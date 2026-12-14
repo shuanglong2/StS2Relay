@@ -46,6 +46,7 @@ internal sealed class RelayServer
         public DateTime LastSeen { get; set; }
         public IPEndPoint? Endpoint { get; set; }
         public ControlConnection? Control { get; set; }
+        public Room? Room { get; set; }
     }
 
     private sealed class ControlConnection : IAsyncDisposable
@@ -97,6 +98,7 @@ internal sealed class RelayServer
     private readonly object _gate = new();
     private readonly Dictionary<string, Room> _roomsByToken = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ClientSession> _clientsByToken = new(StringComparer.Ordinal);
+    private readonly Dictionary<IPEndPoint, Room> _roomsByHostEndpoint = new();
     private readonly ConcurrentDictionary<Task, byte> _connections = new();
     private readonly UdpClient _udp;
     private readonly SemaphoreSlim _udpSendLock = new(1, 1);
@@ -351,7 +353,7 @@ internal sealed class RelayServer
                     RoomName = roomName,
                     HostName = nickname,
                     HostNetId = 1,
-                    MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 8),
+                    MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 4),
                     ModVersion = ReadString(request, "modVersion"),
                     SavedSlots = ParseSavedSlots(request),
                     CreatedAt = DateTime.UtcNow,
@@ -449,8 +451,7 @@ internal sealed class RelayServer
                     LastSeen = DateTime.UtcNow,
                     Control = control
                 };
-                joinedRoom.Clients.Add(client);
-                _clientsByToken[RelayWire.TokenText(token)] = client;
+                AttachClientLocked(joinedRoom, client);
             }
         }
 
@@ -533,8 +534,7 @@ internal sealed class RelayServer
             {
                 client.Control = control;
                 client.LastSeen = DateTime.UtcNow;
-                room = _roomsByToken.Values.FirstOrDefault(
-                    candidate => candidate.Clients.Contains(client));
+                room = client.Room;
             }
         }
 
@@ -597,18 +597,12 @@ internal sealed class RelayServer
             {
                 if (_clientsByToken.TryGetValue(tokenText, out ClientSession? client))
                 {
-                    room = _roomsByToken.Values.FirstOrDefault(candidate => candidate.Clients.Contains(client));
+                    room = client.Room;
+                    DetachClientLocked(client);
                     if (room != null)
                     {
-                        room.Clients.Remove(client);
                         RecalculatePauseLocked(room);
                     }
-                    else
-                    {
-                        room = null;
-                    }
-
-                    _clientsByToken.Remove(tokenText);
                 }
                 else
                 {
@@ -730,7 +724,7 @@ internal sealed class RelayServer
                     {
                         bool wasMissing = room.HostEndpoint == null;
                         endpointBecameAvailable = wasMissing;
-                        room.HostEndpoint = remote;
+                        SetHostEndpointLocked(room, remote);
                         room.HostLastSeen = DateTime.UtcNow;
                         RecalculatePauseLocked(room);
                         if (wasMissing)
@@ -760,7 +754,7 @@ internal sealed class RelayServer
                     string tokenText = RelayWire.TokenText(packet.Token);
                     if (_clientsByToken.TryGetValue(tokenText, out client))
                     {
-                        room = _roomsByToken.Values.FirstOrDefault(candidate => candidate.Clients.Contains(client));
+                        room = client.Room;
                         if (room != null)
                         {
                             client.Endpoint = remote;
@@ -798,8 +792,7 @@ internal sealed class RelayServer
                 IPEndPoint? clientEndpoint = null;
                 lock (_gate)
                 {
-                    room = _roomsByToken.Values.FirstOrDefault(
-                        candidate => candidate.HostEndpoint?.Equals(remote) == true);
+                    _roomsByHostEndpoint.TryGetValue(remote, out room);
                     if (room != null)
                     {
                         room.HostLastSeen = DateTime.UtcNow;
@@ -810,7 +803,6 @@ internal sealed class RelayServer
 
                 if (room != null && client != null && clientEndpoint != null)
                 {
-                    client.LastSeen = DateTime.UtcNow;
                     byte[] outgoing = RelayWire.ServerClientData(client.Token, packet.Payload);
                     await _udp.SendAsync(outgoing, clientEndpoint, cancellationToken);
                 }
@@ -929,14 +921,14 @@ internal sealed class RelayServer
                     RoomName = roomName,
                     HostName = nickname,
                     HostNetId = 1,
-                    MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 8),
+                    MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 4),
                     ModVersion = modVersion,
                     SavedSlots = ParseSavedSlots(request),
                     CreatedAt = DateTime.UtcNow,
-                    HostLastSeen = DateTime.UtcNow,
-                    HostEndpoint = remote
+                    HostLastSeen = DateTime.UtcNow
                 };
                 _roomsByToken[roomId] = room;
+                SetHostEndpointLocked(room, remote);
             }
         }
 
@@ -995,8 +987,7 @@ internal sealed class RelayServer
                     LastSeen = DateTime.UtcNow,
                     Endpoint = remote
                 };
-                room.Clients.Add(client);
-                _clientsByToken[RelayWire.TokenText(token)] = client;
+                AttachClientLocked(room, client);
             }
         }
 
@@ -1033,7 +1024,7 @@ internal sealed class RelayServer
             }
             else
             {
-                room.HostEndpoint = remote;
+                SetHostEndpointLocked(room, remote);
                 room.HostLastSeen = DateTime.UtcNow;
             }
         }
@@ -1083,13 +1074,10 @@ internal sealed class RelayServer
         lock (_gate)
         {
             _clientsByToken.TryGetValue(ReadString(request, "clientToken"), out client);
-            room = client == null
-                ? null
-                : _roomsByToken.Values.FirstOrDefault(candidate => candidate.Clients.Contains(client));
+            room = client?.Room;
             if (client != null)
             {
-                room?.Clients.Remove(client);
-                _clientsByToken.Remove(ReadString(request, "clientToken"));
+                DetachClientLocked(client);
                 if (room != null)
                 {
                     RecalculatePauseLocked(room);
@@ -1224,8 +1212,7 @@ internal sealed class RelayServer
                                 continue;
                             }
 
-                            room.Clients.Remove(client);
-                            _clientsByToken.Remove(RelayWire.TokenText(client.Token));
+                            DetachClientLocked(client);
                             QueueEventLocked(
                                 room,
                                 new JsonObject
@@ -1500,11 +1487,46 @@ internal sealed class RelayServer
         }
     }
 
+    private void AttachClientLocked(Room room, ClientSession client)
+    {
+        client.Room = room;
+        room.Clients.Add(client);
+        _clientsByToken[RelayWire.TokenText(client.Token)] = client;
+    }
+
+    private void DetachClientLocked(ClientSession client)
+    {
+        client.Room?.Clients.Remove(client);
+        client.Room = null;
+        _clientsByToken.Remove(RelayWire.TokenText(client.Token));
+    }
+
+    private void SetHostEndpointLocked(Room room, IPEndPoint remote)
+    {
+        if (room.HostEndpoint != null &&
+            _roomsByHostEndpoint.TryGetValue(room.HostEndpoint, out Room? owner) &&
+            ReferenceEquals(owner, room))
+        {
+            _roomsByHostEndpoint.Remove(room.HostEndpoint);
+        }
+
+        room.HostEndpoint = remote;
+        _roomsByHostEndpoint[remote] = room;
+    }
+
     private void RemoveRoomLocked(Room room)
     {
+        if (room.HostEndpoint != null &&
+            _roomsByHostEndpoint.TryGetValue(room.HostEndpoint, out Room? owner) &&
+            ReferenceEquals(owner, room))
+        {
+            _roomsByHostEndpoint.Remove(room.HostEndpoint);
+        }
+
         _roomsByToken.Remove(room.RoomId);
         foreach (ClientSession client in room.Clients)
         {
+            client.Room = null;
             _clientsByToken.Remove(RelayWire.TokenText(client.Token));
         }
     }

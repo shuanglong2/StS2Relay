@@ -18,14 +18,14 @@ internal static class RelayJoinScreen
     {
         private static bool Prefix(NJoinFriendScreen __instance)
         {
-            if (!RelayConfig.IsUsable)
+            if (!OwnsJoinScreen())
             {
                 return true;
             }
 
-            SetTitle(__instance, "选择服务器上的房间");
+            SetTitle(__instance, TitleForMode());
             __instance.GetNode<Control>("%LoadingOverlay").Visible = false;
-            _ = TaskHelper.RunSafely(ShowRoomsAsync(__instance));
+            _ = TaskHelper.RunSafely(ShowForModeAsync(__instance));
             return false;
         }
     }
@@ -35,12 +35,175 @@ internal static class RelayJoinScreen
     {
         private static bool Prefix(NJoinFriendScreen __instance, ref Task __result)
         {
-            if (!RelayConfig.IsUsable)
+            if (!OwnsJoinScreen())
             {
                 return true;
             }
-            __result = ShowRoomsAsync(__instance);
+            __result = ShowForModeAsync(__instance);
             return false;
+        }
+    }
+
+    private static bool OwnsJoinScreen() =>
+        ModGuard.AllowsGameplay &&
+        RelayConfig.Enabled &&
+        RelayConfig.Mode != LinkMode.Steam &&
+        (RelayConfig.Mode != LinkMode.Relay || RelayConfig.IsUsable);
+
+    private static string TitleForMode() => RelayConfig.Mode switch
+    {
+        LinkMode.Lan => "局域网房间",
+        LinkMode.Direct => "直连 IP",
+        _ => "选择服务器上的房间"
+    };
+
+    private static Task ShowForModeAsync(NJoinFriendScreen screen) => RelayConfig.Mode switch
+    {
+        LinkMode.Lan => ShowLanAsync(screen),
+        LinkMode.Direct => ShowDirectAsync(screen),
+        _ => ShowRoomsAsync(screen)
+    };
+
+    private static async Task ShowLanAsync(NJoinFriendScreen screen)
+    {
+        Control buttonContainer = screen.GetNode<Control>("%ButtonContainer");
+        Control indicator = screen.GetNode<Control>("%LoadingIndicator");
+        MegaLabel noRooms = screen.GetNode<MegaLabel>("%NoFriendsText");
+        indicator.Visible = true;
+        noRooms.Visible = false;
+        ClearButtons(buttonContainer);
+        IReadOnlyList<LanRoom> rooms;
+        try
+        {
+            rooms = await LanBeacon.DiscoverAsync(CancellationToken.None);
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"局域网扫描失败: {error.Message}");
+            rooms = Array.Empty<LanRoom>();
+        }
+
+        if (!GodotObject.IsInstanceValid(screen) || !screen.IsInsideTree())
+        {
+            return;
+        }
+
+        foreach (LanRoom room in rooms)
+        {
+            ulong displayId = DisplayId(room.Host, room.Port);
+            RelayNameDirectory.Register(displayId, room.Name);
+            NJoinFriendButton button = NJoinFriendButton.Create(displayId);
+            buttonContainer.AddChild(button);
+            LanRoom captured = room;
+            button.Connect(
+                NClickableControl.SignalName.Released,
+                Callable.From<NButton>(_ => BeginDirectJoin(screen, captured.Host, captured.Port)));
+        }
+
+        FinishList(indicator, noRooms, buttonContainer, rooms.Count == 0 ? "没有发现局域网房间" : "局域网房间无法显示");
+    }
+
+    private static async Task ShowDirectAsync(NJoinFriendScreen screen)
+    {
+        Control buttonContainer = screen.GetNode<Control>("%ButtonContainer");
+        Control indicator = screen.GetNode<Control>("%LoadingIndicator");
+        MegaLabel noRooms = screen.GetNode<MegaLabel>("%NoFriendsText");
+        indicator.Visible = false;
+        ClearButtons(buttonContainer);
+        string host = RelayConfig.DirectHost;
+        int port = RelayConfig.DirectPort;
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            noRooms.SetTextAutoSize("请先在联机设置里填写直连地址.");
+            noRooms.Visible = true;
+            return;
+        }
+
+        ulong displayId = DisplayId(host, port);
+        RelayNameDirectory.Register(displayId, host + ":" + port.ToString());
+        NJoinFriendButton button = NJoinFriendButton.Create(displayId);
+        buttonContainer.AddChild(button);
+        button.Connect(
+            NClickableControl.SignalName.Released,
+            Callable.From<NButton>(_ => BeginDirectJoin(screen, host, port)));
+        noRooms.Visible = false;
+        ActiveScreenContext.Instance.Update();
+        if (button is Control focus)
+        {
+            focus.TryGrabFocus();
+        }
+
+        await Task.CompletedTask;
+    }
+
+    private static void BeginDirectJoin(NJoinFriendScreen screen, string host, int port)
+    {
+        if (Interlocked.CompareExchange(ref _joinInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = JoinDirectAsync(screen, host, port);
+    }
+
+    private static async Task JoinDirectAsync(NJoinFriendScreen screen, string host, int port)
+    {
+        try
+        {
+            ulong netId = RelayConfig.GetOrCreateClientNetId();
+            RelayNameDirectory.Register(netId, RelayConfig.EffectiveNickname);
+            DirectClientInitializer initializer = new(host, port, netId);
+            await screen.JoinGameAsync(initializer);
+        }
+        catch (Exception error)
+        {
+            RelayLog.Error($"加入 {host}:{port} 失败: {error}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _joinInProgress, 0);
+        }
+    }
+
+    private static ulong DisplayId(string host, int port)
+    {
+        ulong hash = 2166136261;
+        foreach (char character in host + ":" + port.ToString())
+        {
+            hash = (hash ^ character) * 16777619;
+        }
+
+        hash &= 0x7fff_ffff_ffff_fffeUL;
+        return hash < 2 ? 2 : hash;
+    }
+
+    private static void ClearButtons(Control buttonContainer)
+    {
+        foreach (Node child in buttonContainer.GetChildren())
+        {
+            child.QueueFree();
+        }
+    }
+
+    private static void FinishList(
+        Control indicator,
+        MegaLabel noRooms,
+        Control buttonContainer,
+        string emptyText)
+    {
+        indicator.Visible = false;
+        if (buttonContainer.GetChildCount() == 0)
+        {
+            noRooms.SetTextAutoSize(emptyText);
+            noRooms.Visible = true;
+            return;
+        }
+
+        noRooms.Visible = false;
+        ActiveScreenContext.Instance.Update();
+        if (buttonContainer.GetChild(0) is Control first)
+        {
+            first.TryGrabFocus();
         }
     }
 
@@ -51,11 +214,7 @@ internal static class RelayJoinScreen
         MegaLabel noRooms = screen.GetNode<MegaLabel>("%NoFriendsText");
         indicator.Visible = true;
         noRooms.Visible = false;
-
-        foreach (Node child in buttonContainer.GetChildren())
-        {
-            child.QueueFree();
-        }
+        ClearButtons(buttonContainer);
 
         IReadOnlyList<RelayRoomInfo> rooms;
         try
@@ -93,19 +252,11 @@ internal static class RelayJoinScreen
                 Callable.From<NButton>(_ => BeginJoin(screen, room)));
         }
 
-        indicator.Visible = false;
-        noRooms.Visible = buttonContainer.GetChildCount() == 0 && rooms.Count == 0;
-        if (!noRooms.Visible && buttonContainer.GetChildCount() == 0)
-        {
-            noRooms.SetTextAutoSize("当前服务器没有可加入房间");
-            noRooms.Visible = true;
-        }
-        ActiveScreenContext.Instance.Update();
-        if (buttonContainer.GetChildCount() > 0 &&
-            buttonContainer.GetChild(0) is Control first)
-        {
-            first.TryGrabFocus();
-        }
+        FinishList(
+            indicator,
+            noRooms,
+            buttonContainer,
+            rooms.Count == 0 ? "当前服务器没有可加入房间" : "房间列表无法显示");
     }
 
     private static void BeginJoin(NJoinFriendScreen screen, RelayRoomInfo room)

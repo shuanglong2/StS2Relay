@@ -135,7 +135,7 @@ internal static class RelaySettingsUi
 
         Label description = new()
         {
-            Text = "开启后，联机加入页面只显示当前服务器上的可加入房间；Steam 好友联机通道不会用于本模式。修改设置后请重新创建房间。",
+            Text = "选择 Steam, 局域网, 直连 IP 或中继服务器. 中继模式的加入页只显示当前服务器上的房间. 修改后请重新创建房间.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         };
         body.AddChild(description);
@@ -146,6 +146,20 @@ internal static class RelaySettingsUi
             ButtonPressed = RelayConfig.Enabled
         };
         body.AddChild(enabled);
+
+        body.AddChild(LabelText("联机通道"));
+        OptionButton mode = new();
+        mode.AddItem("Steam 好友", (int)LinkMode.Steam);
+        mode.AddItem("局域网", (int)LinkMode.Lan);
+        mode.AddItem("直连 IP", (int)LinkMode.Direct);
+        mode.AddItem("中继服务器", (int)LinkMode.Relay);
+        int modeIndex = mode.GetItemIndex((int)RelayConfig.Mode);
+        if (modeIndex >= 0)
+        {
+            mode.Select(modeIndex);
+        }
+        mode.CustomMinimumSize = new Vector2(0, 38);
+        body.AddChild(mode);
 
         body.AddChild(LabelText("服务器 IP 或域名"));
         LineEdit host = new()
@@ -166,6 +180,26 @@ internal static class RelaySettingsUi
             CustomMinimumSize = new Vector2(0, 38)
         };
         body.AddChild(port);
+
+        body.AddChild(LabelText("直连地址"));
+        LineEdit directHost = new()
+        {
+            Text = RelayConfig.DirectHost,
+            PlaceholderText = "局域网或公网 IP, 加入直连房间时使用",
+            CustomMinimumSize = new Vector2(0, 38)
+        };
+        body.AddChild(directHost);
+
+        body.AddChild(LabelText("直连 / 局域网端口"));
+        SpinBox directPort = new()
+        {
+            MinValue = 1,
+            MaxValue = 65535,
+            Step = 1,
+            Value = RelayConfig.DirectPort,
+            CustomMinimumSize = new Vector2(0, 38)
+        };
+        body.AddChild(directPort);
 
         body.AddChild(LabelText("联机显示昵称"));
         LineEdit nickname = new()
@@ -231,7 +265,11 @@ internal static class RelaySettingsUi
             string nicknameText = RelayConfig.SanitizeNickname(nickname.Text);
             string normalizedHost = hostText;
             int normalizedPort = (int)port.Value;
-            if ((enabled.ButtonPressed || !string.IsNullOrWhiteSpace(hostText)) &&
+            LinkMode selected = mode.Selected < 0
+                ? LinkMode.Relay
+                : (LinkMode)mode.GetItemId(mode.Selected);
+            if (selected == LinkMode.Relay &&
+                (enabled.ButtonPressed || !string.IsNullOrWhiteSpace(hostText)) &&
                 !RelayConfig.TryNormalizeEndpoint(
                     hostText,
                     normalizedPort,
@@ -252,7 +290,10 @@ internal static class RelaySettingsUi
                 enabled.ButtonPressed,
                 normalizedHost,
                 normalizedPort,
-                nicknameText);
+                nicknameText,
+                selected,
+                directHost.Text,
+                (int)directPort.Value);
             layer.QueueFree();
         }));
         actions.AddChild(save);

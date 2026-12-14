@@ -18,7 +18,7 @@ internal static class RelayPatches
     {
         private static bool Prefix(NGame __instance, ref Task<bool> __result)
         {
-            if (!RelayConfig.Enabled)
+            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled)
             {
                 return true;
             }
@@ -50,12 +50,23 @@ internal static class RelayPatches
             int maxClients,
             ref Task<NetErrorInfo?> __result)
         {
-            if (!RelayConfig.IsUsable)
+            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled)
             {
                 return true;
             }
 
-            NetErrorInfo? error = __instance.StartENetHost(33771, maxClients);
+            if (RelayConfig.Mode == LinkMode.Steam)
+            {
+                return true;
+            }
+
+            int port = RelayConfig.Mode == LinkMode.Relay ? 33771 : RelayConfig.DirectPort;
+            if (RelayConfig.Mode == LinkMode.Relay && !RelayConfig.IsUsable)
+            {
+                return true;
+            }
+
+            NetErrorInfo? error = __instance.StartENetHost(port, maxClients);
             __result = Task.FromResult(error);
             return false;
         }
@@ -69,11 +80,21 @@ internal static class RelayPatches
             int maxClients,
             NetErrorInfo? __result)
         {
-            if (!RelayConfig.IsUsable || __result.HasValue)
+            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled || __result.HasValue)
             {
                 return;
             }
-            RelayHostRuntime.Start(__instance, maxClients);
+
+            if (RelayConfig.Mode == LinkMode.Relay && RelayConfig.IsUsable)
+            {
+                RelayHostRuntime.Start(__instance, maxClients);
+                return;
+            }
+
+            if (RelayConfig.Mode == LinkMode.Lan)
+            {
+                LanBeacon.StartHost(RelayConfig.DirectPort);
+            }
         }
     }
 
@@ -83,6 +104,7 @@ internal static class RelayPatches
         private static void Prefix(NetHostGameService __instance)
         {
             RelayHostRuntime.Stop(__instance);
+            LanBeacon.Stop();
         }
     }
 
@@ -100,14 +122,16 @@ internal static class RelayPatches
                 return false;
             }
 
-            if (RelayNameDirectory.HasActiveSession &&
-                RelayNameDirectory.TryGet(playerId, out string name))
+            if (RelayNameDirectory.TryGet(playerId, out string name) &&
+                (RelayNameDirectory.HasActiveSession ||
+                    RelayConfig.Mode is LinkMode.Lan or LinkMode.Direct))
             {
                 __result = name;
                 return false;
             }
 
-            if (RelayConfig.IsUsable &&
+            if (RelayConfig.Enabled &&
+                RelayConfig.Mode != LinkMode.Steam &&
                 platformType == PlatformType.None &&
                 playerId == 1)
             {
@@ -139,7 +163,7 @@ internal static class RelayPatches
             ref int timeoutMax)
         {
             _ = __originalMethod;
-            if (!RelayConfig.IsUsable)
+            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled || RelayConfig.Mode == LinkMode.Steam)
             {
                 return true;
             }

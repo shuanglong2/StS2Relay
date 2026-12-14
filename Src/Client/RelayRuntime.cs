@@ -29,6 +29,7 @@ internal static class RelayNetworkPause
 
     public static void Set(bool paused, string reason = "", int remainingSeconds = 0)
     {
+        SessionCoordinator.SetTransportPaused(paused);
         lock (Sync)
         {
             _paused = paused;

@@ -10,8 +10,11 @@ namespace StS2Relay.Client;
 internal sealed class RelayConfigData
 {
     public bool Enabled { get; set; }
+    public int Mode { get; set; } = (int)LinkMode.Relay;
     public string ServerHost { get; set; } = string.Empty;
     public int ServerPort { get; set; } = 39000;
+    public string DirectHost { get; set; } = string.Empty;
+    public int DirectPort { get; set; } = 39002;
     public string Nickname { get; set; } = string.Empty;
     public string ClientNetId { get; set; } = string.Empty;
 }
@@ -31,6 +34,41 @@ internal static class RelayConfig
             lock (Sync)
             {
                 return _data.Enabled;
+            }
+        }
+    }
+
+    public static LinkMode Mode
+    {
+        get
+        {
+            lock (Sync)
+            {
+                return Enum.IsDefined(typeof(LinkMode), _data.Mode)
+                    ? (LinkMode)_data.Mode
+                    : LinkMode.Relay;
+            }
+        }
+    }
+
+    public static string DirectHost
+    {
+        get
+        {
+            lock (Sync)
+            {
+                return _data.DirectHost.Trim();
+            }
+        }
+    }
+
+    public static int DirectPort
+    {
+        get
+        {
+            lock (Sync)
+            {
+                return _data.DirectPort is >= 1 and <= 65535 ? _data.DirectPort : 39002;
             }
         }
     }
@@ -153,11 +191,17 @@ internal static class RelayConfig
         bool enabled,
         string serverHost,
         int serverPort,
-        string nickname)
+        string nickname,
+        LinkMode mode,
+        string directHost,
+        int directPort)
     {
         lock (Sync)
         {
             _data.Enabled = enabled;
+            _data.Mode = (int)mode;
+            _data.DirectHost = directHost.Trim();
+            _data.DirectPort = Math.Clamp(directPort, 1, 65535);
             if (TryNormalizeEndpoint(
                     serverHost,
                     Math.Clamp(serverPort, 1, 65535),
