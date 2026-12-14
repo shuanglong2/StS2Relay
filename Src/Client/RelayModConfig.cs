@@ -7,7 +7,7 @@ namespace StS2Relay.Client;
 
 public sealed class RelayModConfig : SimpleModConfig
 {
-    public const string FileName = "sts2relay.cfg";
+    public const string FileName = "StS2Relay.cfg";
 
     public static bool Enabled { get; set; }
 
@@ -53,7 +53,6 @@ public sealed class RelayModConfig : SimpleModConfig
     public static int DirectPort { get; set; } = 39002;
 
     public RelayModConfig()
-        : base(FileName)
     {
     }
 
