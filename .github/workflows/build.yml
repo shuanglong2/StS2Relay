@@ -71,7 +71,7 @@ jobs:
           cp sts2relay.json "$mod/sts2relay.json"
           echo "client files:"
           find "$mod" -type f -printf '%f\n'
-          leaked=$(find "$mod" -type f \( -iname 'sts2.dll' -o -iname '0Harmony.dll' -o -iname 'GodotSharp.dll' -o -iname 'Steamworks.NET.dll' -o -iname 'StS2Relay.Common.dll' \))
+          leaked=$(find "$mod" -type f \( -iname 'sts2.dll' -o -iname '0Harmony.dll' -o -iname 'GodotSharp.dll' -o -iname 'Steamworks.NET.dll' -o -iname 'SmartFormat.dll' -o -iname 'BaseLib.dll' -o -iname 'STS2-RitsuLib.dll' -o -iname 'StS2Relay.Common.dll' \))
           if [ -n "$leaked" ]; then
             echo "unexpected assemblies in mod output:" >&2
             echo "$leaked" >&2

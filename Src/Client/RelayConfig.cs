@@ -187,6 +187,45 @@ internal static class RelayConfig
         }
     }
 
+    internal readonly record struct StoredSettings(
+        bool Enabled,
+        LinkMode Mode,
+        string ServerHost,
+        int ServerPort,
+        string DirectHost,
+        int DirectPort,
+        string Nickname);
+
+    internal static StoredSettings ReadStored()
+    {
+        lock (Sync)
+        {
+            LinkMode mode = Enum.IsDefined(typeof(LinkMode), _data.Mode)
+                ? (LinkMode)_data.Mode
+                : LinkMode.Relay;
+            return new StoredSettings(
+                _data.Enabled,
+                mode,
+                _data.ServerHost,
+                _data.ServerPort is >= 1 and <= 65535 ? _data.ServerPort : 39000,
+                _data.DirectHost,
+                _data.DirectPort is >= 1 and <= 65535 ? _data.DirectPort : 39002,
+                _data.Nickname);
+        }
+    }
+
+    internal static void PullOfficial()
+    {
+        Save(
+            RelayModConfig.Enabled,
+            RelayModConfig.ServerHost,
+            RelayModConfig.ServerPort,
+            RelayModConfig.Nickname,
+            RelayModConfig.Mode,
+            RelayModConfig.DirectHost,
+            RelayModConfig.DirectPort);
+    }
+
     public static void Save(
         bool enabled,
         string serverHost,

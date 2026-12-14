@@ -2,11 +2,14 @@
   "id": "sts2relay",
   "name": "杀戮尖塔2联机优化",
   "author": "FrostDragon",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Steam, LAN, direct IP, and relay multiplayer with a safety gate.",
   "has_dll": true,
   "has_pck": false,
   "affects_gameplay": false,
-  "min_game_version": "0.114.0"
+  "min_game_version": "0.114.0",
+  "dependencies": [
+    {"id": "BaseLib", "min_version": "3.4.10"}
+  ]
 }
 

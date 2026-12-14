@@ -1,6 +1,6 @@
 namespace StS2Relay.Client;
 
-internal enum LinkMode
+public enum LinkMode
 {
     Steam = 0,
     Lan = 1,

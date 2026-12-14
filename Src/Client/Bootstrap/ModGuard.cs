@@ -107,7 +107,9 @@ internal static class ModGuard
     {
         if (name.Length == 0 ||
             name.Contains("StS2Relay", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("sts2relay", StringComparison.OrdinalIgnoreCase))
+            name.Contains("sts2relay", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("BaseLib", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("RitsuLib", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
