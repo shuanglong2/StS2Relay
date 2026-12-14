@@ -31,7 +31,7 @@ internal sealed class DirectClientInitializer : IClientConnectionInitializer
         {
             ENetClient client = new(netService);
             netService.Initialize(client, PlatformType.None);
-            return await client.ConnectToHost(_netId, _host, _port, cancelToken);
+            return await client.ConnectToHost(_netId, _host, (ushort)_port, cancelToken);
         }
         catch (OperationCanceledException)
         {

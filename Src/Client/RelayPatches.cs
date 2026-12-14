@@ -66,7 +66,7 @@ internal static class RelayPatches
                 return true;
             }
 
-            NetErrorInfo? error = __instance.StartENetHost(port, maxClients);
+            NetErrorInfo? error = __instance.StartENetHost((ushort)port, maxClients);
             __result = Task.FromResult(error);
             return false;
         }
