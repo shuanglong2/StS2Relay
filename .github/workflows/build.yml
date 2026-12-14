@@ -1,0 +1,86 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            global.json
+            nuget.config
+            Src/**/*.csproj
+
+      - name: Restore
+        run: dotnet restore StS2Relay.sln
+
+      - name: Check format
+        continue-on-error: true
+        run: dotnet format StS2Relay.sln --verify-no-changes --verbosity diagnostic --no-restore
+
+      - name: Check syntax and build
+        run: dotnet build StS2Relay.sln -c Release --no-restore
+
+      - name: Publish server
+        run: |
+          set -euo pipefail
+          dotnet publish Src/Server/StS2Relay.Server.csproj -c Release -r win-x64 --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:EnableCompressionInSingleFile=true \
+            -o artifacts/server/windows-x64
+          dotnet publish Src/Server/StS2Relay.Server.csproj -c Release -r linux-x64 --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:EnableCompressionInSingleFile=true \
+            -o artifacts/server/linux-x64
+
+      - name: Stage client
+        run: |
+          set -euo pipefail
+          mod=artifacts/client/sts2relay
+          mkdir -p "$mod"
+          cp Src/Client/bin/Release/net9.0/sts2relay.dll "$mod/"
+          if [ -f Src/Client/bin/Release/net9.0/sts2relay.pdb ]; then
+            cp Src/Client/bin/Release/net9.0/sts2relay.pdb "$mod/"
+          fi
+          cp sts2relay.json "$mod/sts2relay.json"
+          echo "client files:"
+          find "$mod" -type f -printf '%f\n'
+          leaked=$(find "$mod" -type f \( -iname 'sts2.dll' -o -iname '0Harmony.dll' -o -iname 'GodotSharp.dll' -o -iname 'Steamworks.NET.dll' -o -iname 'StS2Relay.Common.dll' \))
+          if [ -n "$leaked" ]; then
+            echo "unexpected assemblies in mod output:" >&2
+            echo "$leaked" >&2
+            exit 1
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: StS2Relay
+          path: artifacts/
+          if-no-files-found: error

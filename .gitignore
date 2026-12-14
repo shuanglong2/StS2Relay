@@ -1,0 +1,20 @@
+# 本地参考、云编译产物、本地下载的包
+Ref/
+Publish/
+Packages/
+
+# 编译输出
+**/bin/
+**/obj/
+artifacts/
+dist/
+release/
+test-results/
+
+# 本地与运行时
+.vs/
+.idea/
+*.user
+*.suo
+*.log
+relay-config.json
