@@ -54,12 +54,6 @@
     </PackageReference>
   </ItemGroup>
 
-  <ItemGroup>
-    <PackageReference Include="Alchyr.Sts2.BaseLib" Version="3.4.10">
-      <PrivateAssets>all</PrivateAssets>
-    </PackageReference>
-  </ItemGroup>
-
   <!-- 游戏只加载 sts2relay.dll. 共享源码直接编进客户端, 避免额外依赖程序集. 服务端仍引用 StS2Relay.Common. -->
   <ItemGroup>
     <Compile Include="..\Common\**\*.cs" Exclude="..\Common\bin\**\*;..\Common\obj\**\*" Link="Common\%(RecursiveDir)%(Filename)%(Extension)" />

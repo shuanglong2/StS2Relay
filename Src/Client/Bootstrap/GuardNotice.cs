@@ -14,6 +14,7 @@ internal static class GuardNotice
     {
         private static void Postfix(NMainMenu __instance)
         {
+            BaseLibOptional.TryInstall();
             if (ModGuard.AllowsGameplay || _shown)
             {
                 return;

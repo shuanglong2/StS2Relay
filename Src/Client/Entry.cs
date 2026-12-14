@@ -1,4 +1,3 @@
-using BaseLib.Extensions;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Modding;
@@ -16,37 +15,18 @@ public static class Entry
     {
         RelayConfig.Load();
         ModGuard.Evaluate();
-        try
-        {
-            RelayModConfig.Install();
-        }
-        catch (Exception error)
-        {
-            RelayLog.Warn("BaseLib 配置没有挂上, 继续使用已保存的联机配置: " + error.Message);
-        }
-
         Harmony harmony = new(ModId);
         if (!ModGuard.AllowsGameplay)
         {
             PatchLoader.Apply(harmony, typeof(GuardNotice));
+            BaseLibOptional.TryInstall();
             RelayLog.Warn(ModGuard.Reason);
             return;
         }
 
-        try
-        {
-            if (!harmony.TryPatchAll(typeof(Entry).Assembly))
-            {
-                RelayLog.Warn("部分联机补丁没有挂上, 已跳过失败项.");
-            }
-        }
-        catch (Exception error)
-        {
-            RelayLog.Warn("BaseLib 补丁入口不可用, 改用内置加载: " + error.Message);
-            PatchLoader.ApplyAll(harmony);
-        }
-
+        PatchLoader.ApplyAll(harmony);
         SteamLobbyRetention.TryInstall(harmony);
+        BaseLibOptional.TryInstall();
         RelayLog.Info(
             RelayConfig.Enabled
                 ? $"已加载 {RelayBuildInfo.ModVersion}, 通道 {RelayConfig.Mode}."

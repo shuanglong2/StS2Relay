@@ -214,18 +214,6 @@ internal static class RelayConfig
         }
     }
 
-    internal static void PullOfficial()
-    {
-        Save(
-            RelayModConfig.Enabled,
-            RelayModConfig.ServerHost,
-            RelayModConfig.ServerPort,
-            RelayModConfig.Nickname,
-            RelayModConfig.Mode,
-            RelayModConfig.DirectHost,
-            RelayModConfig.DirectPort);
-    }
-
     public static void Save(
         bool enabled,
         string serverHost,
