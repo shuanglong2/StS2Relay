@@ -13,7 +13,7 @@ internal enum GuardState
 
 internal static class ModGuard
 {
-    public const string SupportedGameVersion = "0.114.0";
+    public const string SupportedGameVersion = "0.115.0";
 
     private static readonly string[] ConflictMarkers =
     [

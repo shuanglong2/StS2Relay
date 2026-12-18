@@ -1,6 +1,6 @@
 # 杀戮尖塔 2 联机优化
 
-这是一个面向《杀戮尖塔 2》`v0.114.0` 的联机模组, 在主菜单的“联机优化设置”里选择 Steam, 局域网, 直连 IP 或中继服务器. 不需要安装 BaseLib 或 RitsuLib. 如果已经装了, 同一份设置也会出现在 BaseLib 的模组设置里, RitsuLib 会镜像那一页. 与 DirectConnectIP, AutoReconnect, STS2HostCardAuthority 同时加载时, 本模组会停用联机补丁并在主菜单说明原因. 它包含:
+这是一个面向《杀戮尖塔 2》`v0.115.0` 的联机模组, 在主菜单的“联机优化设置”里选择 Steam, 局域网, 直连 IP 或中继服务器. 不需要安装 BaseLib 或 RitsuLib. 如果已经装了, 同一份设置也会出现在 BaseLib 的模组设置里, RitsuLib 会镜像那一页. 与 DirectConnectIP, AutoReconnect, STS2HostCardAuthority 同时加载时, 本模组会停用联机补丁并在主菜单说明原因. 它包含:
 
 - 游戏内设置: 开启联机优化, 联机通道, 服务器地址, 端口, 昵称, 以及中继连接测试.
 - 中转房间目录：联机加入页面只显示当前服务器上可加入的房间。
@@ -23,6 +23,10 @@
 3. 启动游戏, 在主菜单右下角点击“联机优化设置”.
 4. 勾选“开启联机优化”, 选择通道. 中继模式填写服务器公网 IP/域名与端口, 先点“测试连接”, 确认 TCP 与 UDP 都成功后保存.
 5. 重启游戏, 使 Steam 初始化兼容和网络显示名补丁完整生效. 装了 BaseLib 时, 主菜单的模组设置里也会有同一页.
+
+## 2.3.0
+
+- 适配游戏 `v0.115.0`. 云端对照 `Book.StS2.RefLib` `0.115.0-beta` 编译, 最低游戏版本为 `0.115.0`.
 
 ## 2.2.0
 
@@ -108,5 +112,5 @@ server/
 - `StS2Relay.Server`, 命名空间 `StS2Relay.Server`
 - `StS2Relay.Common`, 命名空间 `StS2Relay.Common`, 客户端与服务端共用的线路协议
 
-客户端在云端对照 `Book.StS2.RefLib` `0.114.0-beta` 编译. 本机装有游戏时则改用游戏目录里的 `sts2.dll` 和 `0Harmony.dll`. 产物不携带游戏程序集, BaseLib 或 RitsuLib. 产物在 Actions artifact `StS2Relay` 中.
+客户端在云端对照 `Book.StS2.RefLib` `0.115.0-beta` 编译. 本机装有游戏时则改用游戏目录里的 `sts2.dll` 和 `0Harmony.dll`. 产物不携带游戏程序集, BaseLib 或 RitsuLib. 产物在 Actions artifact `StS2Relay` 中.
 
