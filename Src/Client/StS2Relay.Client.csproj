@@ -36,9 +36,6 @@
 
   <!-- GitHub Actions 上没有游戏, 改用 Book.StS2.RefLib 0.115.0-beta 对齐 v0.115.0. -->
   <ItemGroup Condition="'$(UseGameAssemblies)' != 'true'">
-    <PackageReference Include="Krafs.Publicizer" Version="2.3.0">
-      <PrivateAssets>all</PrivateAssets>
-    </PackageReference>
     <PackageReference Include="Book.StS2.RefLib" Version="0.115.0-beta">
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
@@ -46,7 +43,6 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>compile</IncludeAssets>
     </PackageReference>
-    <Publicize Include="sts2" IncludeVirtualMembers="false" IncludeCompilerGeneratedMembers="false" />
   </ItemGroup>
 
   <!-- 游戏只加载 sts2relay.dll. 共享源码直接编进客户端, 避免额外依赖程序集. 服务端仍引用 StS2Relay.Common. -->
