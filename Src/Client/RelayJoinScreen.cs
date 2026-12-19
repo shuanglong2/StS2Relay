@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Godot;
 using HarmonyLib;
+using StS2Relay.Common;
 using MegaCrit.Sts2.addons.mega_text;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
@@ -217,6 +218,7 @@ internal static class RelayJoinScreen
         ClearButtons(buttonContainer);
 
         IReadOnlyList<RelayRoomInfo> rooms;
+        string emptyText = "当前服务器没有可加入房间";
         try
         {
             rooms = await RelayApi.ListRoomsAsync(
@@ -227,15 +229,25 @@ internal static class RelayJoinScreen
         }
         catch (Exception error)
         {
-            RelayLog.Warn($"读取中转房间失败：{error.Message}");
+            RelayLog.Warn($"读取中转房间失败: {error.Message}");
             rooms = Array.Empty<RelayRoomInfo>();
-            noRooms.SetTextAutoSize(
-                $"无法连接联机优化服务器\n{RelayApi.DescribeConnectionError(error, RelayConfig.ServerHost, RelayConfig.ServerPort)}");
+            emptyText = $"无法连接联机优化服务器\n{RelayApi.DescribeConnectionError(error, RelayConfig.ServerHost, RelayConfig.ServerPort)}";
         }
 
         if (!GodotObject.IsInstanceValid(screen) || !screen.IsInsideTree())
         {
             return;
+        }
+
+        ReconnectTicket? ticket = ReconnectTicketStore.Load();
+        if (ticket != null)
+        {
+            NJoinFriendButton reconnect = NJoinFriendButton.Create(1);
+            buttonContainer.AddChild(reconnect);
+            RelayNameDirectory.Register(1, "检测到中断的对局, 一键重连");
+            reconnect.Connect(
+                NClickableControl.SignalName.Released,
+                Callable.From<NButton>(_ => BeginTicketReconnect(screen, ticket)));
         }
 
         foreach (RelayRoomInfo room in rooms)
@@ -256,7 +268,21 @@ internal static class RelayJoinScreen
             indicator,
             noRooms,
             buttonContainer,
-            rooms.Count == 0 ? "当前服务器没有可加入房间" : "房间列表无法显示");
+            rooms.Count == 0 ? emptyText : "房间列表无法显示");
+    }
+
+    private static void BeginTicketReconnect(NJoinFriendScreen screen, ReconnectTicket ticket)
+    {
+        RelayRoomInfo room = new(
+            ticket.RoomId,
+            ticket.Nickname + "的房间",
+            ticket.Nickname,
+            1,
+            4,
+            true,
+            Array.Empty<RelayPlayerInfo>(),
+            Array.Empty<RelaySavedSlot>());
+        BeginJoin(screen, room);
     }
 
     private static void BeginJoin(NJoinFriendScreen screen, RelayRoomInfo room)
@@ -335,29 +361,44 @@ internal static class RelayJoinScreen
         {
         }
 
-        string nickname = RelayConfig.EffectiveNickname;
-        List<RelaySavedSlot> nameMatches = candidates
-            .Where(slot => acceptedNames.Contains(slot.Name))
-            .ToList();
-        if (nameMatches.Count == 1)
+        ulong steamId = 0;
+        try
         {
-            return nameMatches[0].NetId;
+            if (MegaCrit.Sts2.Core.Platform.Steam.SteamInitializer.Initialized)
+            {
+                steamId = MegaCrit.Sts2.Core.Platform.PlatformUtil.GetLocalPlayerId(
+                    MegaCrit.Sts2.Core.Platform.PlatformType.Steam);
+            }
         }
-        if (nameMatches.Count > 1)
+        catch
+        {
+        }
+
+        SlotMatch match = SlotResolver.Resolve(
+            candidates.Select(slot => new SlotCandidate(slot.NetId, slot.Name, slot.Character, slot.IsHost, slot.SteamId, slot.DeviceId)).ToList(),
+            steamId,
+            RelayConfig.GetOrCreateClientNetId(),
+            acceptedNames);
+        if (match.Kind is SlotMatchKind.SteamId or SlotMatchKind.DeviceId or SlotMatchKind.UniqueName)
+        {
+            return match.NetId;
+        }
+
+        if (match.Kind == SlotMatchKind.AmbiguousName)
         {
             RelayUi.ShowMessage(
                 "同名玩家冲突",
-                $"存档中有 {nameMatches.Count} 个玩家都叫“{nickname}”。为避免接管错误角色，当前不会自动加入。");
+                $"存档中有 {match.Options.Count} 个玩家昵称冲突. 请改用不重复昵称后再加入.");
             return null;
         }
 
         string available = string.Join(
             "\n",
-            candidates.Select(slot => $"· {slot.Name}（{slot.Character}）"));
+            candidates.Select(slot => $"· {slot.Name} ({slot.Character})"));
         RelayUi.ShowMessage(
-            "没有匹配的存档槽位",
-            $"当前昵称“{nickname}”没有对应的存档槽位。存档中的玩家：\n{available}");
-        return null;
+            "请认领存档槽位",
+            $"当前身份没有唯一匹配的存档槽位. 可选玩家:\n{available}\n请把昵称改成要认领的角色名后再加入.");
+        return match.Options.Count == 1 ? match.Options[0].NetId : null;
     }
 
     private static void RefreshNames(IEnumerable<RelayPlayerInfo> players)

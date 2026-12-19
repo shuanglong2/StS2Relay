@@ -1,20 +1,34 @@
-# 本地参考、云编译产物、本地下载的包
-Ref/
-Publish/
-Packages/
+# Git 只追踪 Src, Res, Test, Docs, Scripts, 以及克隆后还原/编译所需的入口文件.
+*
 
-# 编译输出
+!.gitignore
+!README.md
+!CHANGELOG.md
+!LICENSE
+!StS2Relay.sln
+!global.json
+!nuget.config
+!Directory.Build.props
+!Directory.Build.targets
+
+!.github/
+!.github/**
+
+!Src/
+!Src/**
+!Res/
+!Res/**
+!Test/
+!Test/**
+!Docs/
+!Docs/**
+!Scripts/
+!Scripts/**
+
+# 即使落在 Src/Test 下, 也不追踪编译缓存
+**/.godot/
+**/.godot/**
 **/bin/
+**/bin/**
 **/obj/
-artifacts/
-dist/
-release/
-test-results/
-
-# 本地与运行时
-.vs/
-.idea/
-*.user
-*.suo
-*.log
-relay-config.json
+**/obj/**

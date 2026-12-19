@@ -81,7 +81,6 @@ internal static class LanBeacon
     {
         using UdpClient udp = new(AddressFamily.InterNetwork);
         udp.EnableBroadcast = true;
-        IPEndPoint target = new(IPAddress.Broadcast, BeaconPort);
         while (!cancellationToken.IsCancellationRequested)
         {
             try
@@ -92,7 +91,10 @@ internal static class LanBeacon
                     gamePort,
                     1,
                     4));
-                await udp.SendAsync(packet, target, cancellationToken);
+                foreach (IPEndPoint target in BroadcastTargets())
+                {
+                    await udp.SendAsync(packet, target, cancellationToken);
+                }
                 await Task.Delay(TimeSpan.FromMilliseconds(1500), cancellationToken);
             }
             catch (OperationCanceledException)
@@ -103,6 +105,36 @@ internal static class LanBeacon
             {
                 RelayLog.Warn($"局域网广播失败: {error.Message}");
                 break;
+            }
+        }
+    }
+
+    private static IEnumerable<IPEndPoint> BroadcastTargets()
+    {
+        yield return new IPEndPoint(IPAddress.Broadcast, BeaconPort);
+        foreach (System.Net.NetworkInformation.NetworkInterface nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
+            {
+                continue;
+            }
+
+            foreach (System.Net.NetworkInformation.UnicastIPAddressInformation address in nic.GetIPProperties().UnicastAddresses)
+            {
+                if (address.Address.AddressFamily != AddressFamily.InterNetwork || address.IPv4Mask == null)
+                {
+                    continue;
+                }
+
+                byte[] ip = address.Address.GetAddressBytes();
+                byte[] mask = address.IPv4Mask.GetAddressBytes();
+                byte[] broadcast = new byte[4];
+                for (int i = 0; i < 4; i++)
+                {
+                    broadcast[i] = (byte)(ip[i] | ~mask[i]);
+                }
+
+                yield return new IPEndPoint(new IPAddress(broadcast), BeaconPort);
             }
         }
     }

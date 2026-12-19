@@ -12,7 +12,9 @@ internal sealed record RelaySavedSlot(
     ulong NetId,
     string Name,
     string Character,
-    bool IsHost);
+    bool IsHost,
+    ulong SteamId = 0,
+    ulong DeviceId = 0);
 
 internal sealed record RelayRoomInfo(
     string RoomId,
@@ -161,7 +163,7 @@ internal static class RelayApi
             new JsonObject
             {
                 ["action"] = "list_rooms",
-                ["protocol"] = 1
+                ["protocol"] = RelayConstants.ProtocolVersion
             },
             timeout.Token);
         string? line = await reader.ReadLineAsync(timeout.Token);
@@ -271,11 +273,15 @@ internal static class RelayApi
             {
                 if (ulong.TryParse(ReadString(slot, "netId"), out ulong netId))
                 {
+                    ulong.TryParse(ReadString(slot, "steamId"), out ulong steamId);
+                    ulong.TryParse(ReadString(slot, "deviceId"), out ulong deviceId);
                     savedSlots.Add(new RelaySavedSlot(
                         netId,
                         ReadString(slot, "name"),
                         ReadString(slot, "character"),
-                        ReadBool(slot, "isHost")));
+                        ReadBool(slot, "isHost"),
+                        steamId,
+                        deviceId));
                 }
             }
         }

@@ -19,7 +19,10 @@ public enum RelayPacketType : byte
     ServerProbe = 11,
     ControlRequest = 20,
     ControlResponse = 21,
-    ControlEvent = 22
+    ControlEvent = 22,
+    GameFrame = 30,
+    ReliableHop = 31,
+    TransportSwitch = 32
 }
 
 public readonly record struct RelayPacket(
@@ -31,11 +34,16 @@ public readonly record struct RelayPacket(
 
 public static class RelayWire
 {
-    public const int TokenBytes = 16;
-    public const int HostTokenBytes = 32;
+    public const int TokenBytes = RelayConstants.TokenBytes;
+    public const int HostTokenBytes = RelayConstants.HostTokenBytes;
     public const int HeaderBytes = 8;
     public const int MaxDatagramBytes = 65507;
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("STS2ROP1");
+
+    public static void WriteMagic(byte[] packet) => Magic.CopyTo(packet, 0);
+
+    public static bool HasMagic(ReadOnlySpan<byte> packet) =>
+        packet.Length >= HeaderBytes && packet[..HeaderBytes].SequenceEqual(Magic);
 
     public static byte[] NewToken(int length)
     {
@@ -215,12 +223,28 @@ public static class RelayWire
 
             case RelayPacketType.ClientProbe:
             case RelayPacketType.ServerProbe:
+            case RelayPacketType.ReliableHop:
+            case RelayPacketType.TransportSwitch:
                 parsed = new RelayPacket(
                     type,
                     Array.Empty<byte>(),
                     Array.Empty<byte>(),
                     0,
                     packet[offset..].ToArray());
+                return true;
+
+            case RelayPacketType.GameFrame:
+                if (!GameFrameWire.TryDecode(packet, out GameFrame frame))
+                {
+                    return false;
+                }
+
+                parsed = new RelayPacket(
+                    type,
+                    frame.SessionToken,
+                    Array.Empty<byte>(),
+                    (uint)frame.FromPeerId,
+                    packet.ToArray());
                 return true;
 
             case RelayPacketType.ControlRequest:

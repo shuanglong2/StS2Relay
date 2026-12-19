@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>StS2Relay.Smoke</RootNamespace>
+    <AssemblyName>StS2Relay.Smoke</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\Src\Common\StS2Relay.Common.csproj" />
+  </ItemGroup>
+</Project>

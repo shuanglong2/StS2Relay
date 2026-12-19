@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <RepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)'))</RepoRoot>
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>13.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <RestorePackagesPath>$(RepoRoot)Packages</RestorePackagesPath>
+    <BaseOutputPath>$(RepoRoot)Build\bin\$(MSBuildProjectName)\</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(RepoRoot)Build\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath>$(RepoRoot)Build\obj\$(MSBuildProjectName)\</MSBuildProjectExtensionsPath>
+    <GodotProjectDir Condition="'$(MSBuildProjectName)' == 'StS2Relay.Client'">$(RepoRoot)Build\godot\$(MSBuildProjectName)\</GodotProjectDir>
+    <DefaultItemExcludes>$(DefaultItemExcludes);$(RepoRoot)Build\**;$(RepoRoot)Packages\**;$(RepoRoot)Publish\**;$(RepoRoot)Ref\**</DefaultItemExcludes>
+  </PropertyGroup>
+</Project>

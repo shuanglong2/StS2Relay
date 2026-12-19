@@ -1,21 +1,18 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <Import Project="Sts2PathDiscovery.props" />
+<Project Sdk="Godot.NET.Sdk/4.5.1" InitialTargets="CheckDependencyPaths">
+  <Import Project="..\Sts2PathDiscovery.props" />
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-    <LangVersion>latest</LangVersion>
     <RootNamespace>StS2Relay.Client</RootNamespace>
     <AssemblyName>sts2relay</AssemblyName>
     <EnableDynamicLoading>true</EnableDynamicLoading>
-    <!-- 模组是 MSIL, 本机游戏程序集是单一平台. 引用程序集里的 IgnoresAccessChecksTo 与 Harmony 同名. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GodotDisabledSourceGenerators>GodotPluginsInitializer</GodotDisabledSourceGenerators>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <NoWarn>$(NoWarn);MSB3270;CS0436</NoWarn>
   </PropertyGroup>
 
-  <!-- 装有游戏时走官方模板: 游戏目录里的 sts2 / 0Harmony, Publicizer, 不把这些 DLL 复制进模组. -->
-  <ItemGroup Condition="'$(UseGameAssemblies)' == 'true'">
-    <PackageReference Include="Krafs.Publicizer" Version="2.3.2">
+  <ItemGroup>
+    <PackageReference Include="Krafs.Publicizer" Version="2.3.0">
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <Reference Include="sts2">
@@ -30,36 +27,32 @@
       <HintPath>$(GodotSharpPath)</HintPath>
       <Private>false</Private>
     </Reference>
-    <Publicize Include="sts2" IncludeVirtualMembers="false" IncludeCompilerGeneratedMembers="false" />
-  </ItemGroup>
-
-  <ItemGroup Condition="'$(UseGameAssemblies)' == 'true' and Exists('$(Sts2DataDir)/Steamworks.NET.dll')">
     <Reference Include="Steamworks.NET">
       <HintPath>$(Sts2DataDir)/Steamworks.NET.dll</HintPath>
       <Private>false</Private>
     </Reference>
-  </ItemGroup>
-
-  <!-- Actions 上没有游戏. Book.StS2.RefLib 0.115.0-beta 对齐当前游戏 v0.115.0. -->
-  <ItemGroup Condition="'$(UseGameAssemblies)' != 'true'">
-    <PackageReference Include="Book.StS2.RefLib" Version="0.115.0-beta">
-      <PrivateAssets>all</PrivateAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup Condition="'$(UseGameAssemblies)' != 'true' or !Exists('$(Sts2DataDir)/Steamworks.NET.dll')">
-    <PackageReference Include="Steamworks.NET" Version="2024.8.0">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>compile</IncludeAssets>
-    </PackageReference>
+    <Publicize Include="sts2" IncludeVirtualMembers="false" IncludeCompilerGeneratedMembers="false" />
   </ItemGroup>
 
   <!-- 游戏只加载 sts2relay.dll. 共享源码直接编进客户端, 避免额外依赖程序集. 服务端仍引用 StS2Relay.Common. -->
   <ItemGroup>
-    <Compile Include="..\Common\**\*.cs" Exclude="..\Common\bin\**\*;..\Common\obj\**\*" Link="Common\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\Common\**\*.cs" Link="Common\%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="..\..\sts2relay.json" Link="sts2relay.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\Res\sts2relay.json" Link="sts2relay.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <Target Name="CheckDependencyPaths">
+    <Error Text="找不到杀戮尖塔 2 数据目录 '$(Sts2DataDir)'. 请安装游戏, 或传入 /p:Sts2Path=..."
+           Condition="'$(Sts2DataDir)' == '' or !Exists('$(Sts2DataDir)')" />
+    <Error Text="找不到 sts2.dll: '$(Sts2DataDir)/sts2.dll'"
+           Condition="!Exists('$(Sts2DataDir)/sts2.dll')" />
+    <Error Text="找不到 0Harmony.dll: '$(Sts2DataDir)/0Harmony.dll'"
+           Condition="!Exists('$(Sts2DataDir)/0Harmony.dll')" />
+    <Error Text="找不到 GodotSharp.dll"
+           Condition="'$(GodotSharpPath)' == '' or !Exists('$(GodotSharpPath)')" />
+    <Error Text="找不到 Steamworks.NET.dll: '$(Sts2DataDir)/Steamworks.NET.dll'"
+           Condition="!Exists('$(Sts2DataDir)/Steamworks.NET.dll')" />
+  </Target>
 </Project>

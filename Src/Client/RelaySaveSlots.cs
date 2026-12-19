@@ -84,7 +84,9 @@ internal static class RelaySaveSlots
                 isHost ? 1 : player.NetId,
                 name,
                 player.CharacterId?.Entry ?? "UNKNOWN",
-                isHost));
+                isHost,
+                player.NetId,
+                player.NetId));
         }
 
         ulong oldHostId = host.NetId;
@@ -131,7 +133,9 @@ internal static class RelaySaveSlots
                     player.NetId,
                     name,
                     player.Character.Id.Entry,
-                    player.NetId == localId));
+                    player.NetId == localId,
+                    player.NetId,
+                    player.NetId));
             }
             Record(save.StartTime, slots);
         }

@@ -15,6 +15,7 @@ public static class Entry
     {
         RelayConfig.Load();
         ModGuard.Evaluate();
+        ReconnectTicketStore.Load();
         Harmony harmony = new(ModId);
         if (!ModGuard.AllowsGameplay)
         {
@@ -26,6 +27,8 @@ public static class Entry
 
         PatchLoader.ApplyAll(harmony);
         SteamLobbyRetention.TryInstall(harmony);
+        NetUpdatePump.Ensure();
+        RelayDebugHarness.Ensure();
         BaseLibOptional.TryInstall();
         RelayLog.Info(
             RelayConfig.Enabled

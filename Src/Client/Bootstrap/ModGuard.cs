@@ -1,6 +1,16 @@
 using System.Reflection;
+using Godot;
+using MegaCrit.Sts2.Core.Modding;
 using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
+using MegaCrit.Sts2.Core.Multiplayer.Replay;
+using MegaCrit.Sts2.Core.Multiplayer.Transport;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Runs;
+using StS2Relay.Common;
 
 namespace StS2Relay.Client;
 
@@ -15,19 +25,9 @@ internal static class ModGuard
 {
     public const string SupportedGameVersion = "0.115.0";
 
-    private static readonly string[] ConflictMarkers =
-    [
-        "DirectConnectIP",
-        "STS2HostCardAuthority",
-        "AutoReconnectMinCore"
-    ];
-
     public static GuardState State { get; private set; } = GuardState.Ready;
-
     public static string Reason { get; private set; } = string.Empty;
-
     public static IReadOnlyList<string> Conflicts { get; private set; } = Array.Empty<string>();
-
     public static bool AllowsGameplay => State == GuardState.Ready;
 
     public static void Evaluate()
@@ -41,6 +41,18 @@ internal static class ModGuard
                 State = GuardState.DisabledByConflict;
                 Reason = "检测到冲突模组: " + string.Join(", ", conflicts) +
                     ". StS2Relay 已停用联机补丁, 卸下这些模组后重启游戏.";
+                return;
+            }
+
+            string version = SafeGameVersion();
+            if (!IsEditorOrDebugBuild() &&
+                !string.IsNullOrWhiteSpace(version) &&
+                !version.Contains(SupportedGameVersion, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(version, "UNKNOWN", StringComparison.OrdinalIgnoreCase))
+            {
+                State = GuardState.DisabledBySymbols;
+                Reason = "当前游戏版本 " + version + " 与模组支持的 " + SupportedGameVersion +
+                    " 不一致. StS2Relay 已停用, 请等待模组更新.";
                 return;
             }
 
@@ -64,24 +76,28 @@ internal static class ModGuard
 
     private static bool CoreSymbolsExist(out string missing)
     {
-        if (typeof(NetHostGameService).GetMethod(nameof(NetHostGameService.StartSteamHost)) == null)
-        {
-            missing = "NetHostGameService.StartSteamHost";
-            return false;
-        }
+        (string Name, bool Ok)[] checks =
+        [
+            ("NetHostGameService.StartSteamHost", typeof(NetHostGameService).GetMethod(nameof(NetHostGameService.StartSteamHost)) != null),
+            ("NetHostGameService.StartENetHost", typeof(NetHostGameService).GetMethod(nameof(NetHostGameService.StartENetHost)) != null),
+            ("NetHost", typeof(NetHost).IsAbstract),
+            ("NetClient", typeof(NetClient).IsAbstract),
+            ("RunLobby", typeof(RunLobby).GetMethod("HandleClientRejoinRequestMessage", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) != null),
+            ("JoinFlow.Begin", typeof(JoinFlow).GetMethod(nameof(JoinFlow.Begin)) != null),
+            ("ChecksumTracker.CompareChecksums", typeof(ChecksumTracker).GetMethod("CompareChecksums", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) != null),
+            ("CombatManager.Pause", typeof(CombatManager).GetMethod(nameof(CombatManager.Pause)) != null),
+            ("CombatReplayWriter", typeof(CombatReplayWriter).GetField("_replay", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) != null),
+            ("RunManager.GetRejoinMessage", typeof(RunManager).GetMethod("GetRejoinMessage", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) != null),
+            ("NMainMenu._Ready", typeof(NMainMenu).GetMethod("_Ready", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic) != null)
+        ];
 
-        if (typeof(NetHostGameService).GetMethod(nameof(NetHostGameService.StartENetHost)) == null)
+        foreach ((string name, bool ok) in checks)
         {
-            missing = "NetHostGameService.StartENetHost";
-            return false;
-        }
-
-        if (typeof(NMainMenu).GetMethod(
-                "_Ready",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic) == null)
-        {
-            missing = "NMainMenu._Ready";
-            return false;
+            if (!ok)
+            {
+                missing = name;
+                return false;
+            }
         }
 
         missing = string.Empty;
@@ -94,39 +110,76 @@ internal static class ModGuard
         foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
         {
             string name = assembly.GetName().Name ?? string.Empty;
-            if (IsConflict(name))
+            if (ConflictRules.IsConflictName(name))
             {
                 found.Add(name);
             }
+
+            foreach (Type type in SafeGetTypes(assembly))
+            {
+                if (ConflictRules.IsConflictName(type.Name) || ConflictRules.IsConflictName(type.FullName))
+                {
+                    found.Add(type.Name);
+                }
+            }
+        }
+
+        try
+        {
+            foreach (Mod mod in ModManager.Mods)
+            {
+                string id = mod.manifest?.id ?? string.Empty;
+                string name = mod.manifest?.name ?? string.Empty;
+                if (ConflictRules.IsConflictName(id) || ConflictRules.IsConflictName(name))
+                {
+                    found.Add(string.IsNullOrWhiteSpace(name) ? id : name);
+                }
+            }
+        }
+        catch
+        {
         }
 
         return found.OrderBy(item => item, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    private static bool IsConflict(string name)
+    private static IEnumerable<Type> SafeGetTypes(Assembly assembly)
     {
-        if (name.Length == 0 ||
-            name.Contains("StS2Relay", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("sts2relay", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("BaseLib", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("RitsuLib", StringComparison.OrdinalIgnoreCase))
+        try
+        {
+            return assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException error)
+        {
+            return error.Types.Where(type => type != null)!;
+        }
+        catch
+        {
+            return Array.Empty<Type>();
+        }
+    }
+
+    private static string SafeGameVersion()
+    {
+        try
+        {
+            return NGame.GetGameVersion();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static bool IsEditorOrDebugBuild()
+    {
+        try
+        {
+            return OS.HasFeature("editor") || OS.IsDebugBuild();
+        }
+        catch
         {
             return false;
         }
-
-        if (name.StartsWith("AutoReconnect", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        foreach (string marker in ConflictMarkers)
-        {
-            if (name.Contains(marker, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 }

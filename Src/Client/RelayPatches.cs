@@ -1,6 +1,4 @@
 using System.Reflection;
-using System.Text.Json;
-using System.Threading.Tasks;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
@@ -30,80 +28,75 @@ internal static class RelayPatches
             }
             catch (Exception error)
             {
-                RelayLog.Warn($"Steam 初始化失败，联机优化继续使用本地平台：{error.Message}");
+                RelayLog.Warn($"Steam 初始化失败, 联机优化继续使用本地平台: {error.Message}");
             }
 
             if (!initialized)
             {
-                RelayLog.Warn("Steam 不可用；联机优化将使用“非正版玩家”默认昵称，但仍可通过服务器联机。");
+                RelayLog.Warn("Steam 不可用; 联机优化将使用“非正版玩家”默认昵称, 但仍可通过服务器联机.");
             }
+
             __result = Task.FromResult(true);
             return false;
         }
     }
 
     [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.StartSteamHost))]
-    private static class SteamHostToRelayPatch
+    private static class SteamHostRedirectPatch
     {
         private static bool Prefix(
             NetHostGameService __instance,
             int maxClients,
             ref Task<NetErrorInfo?> __result)
         {
-            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled)
+            if (!ShouldReplaceHost())
             {
                 return true;
             }
 
-            if (RelayConfig.Mode == LinkMode.Steam)
-            {
-                return true;
-            }
-
-            int port = RelayConfig.Mode == LinkMode.Relay ? 33771 : RelayConfig.DirectPort;
-            if (RelayConfig.Mode == LinkMode.Relay && !RelayConfig.IsUsable)
-            {
-                return true;
-            }
-
-            NetErrorInfo? error = __instance.StartENetHost((ushort)port, maxClients);
-            __result = Task.FromResult(error);
+            __result = StartCustomHostAsync(__instance, maxClients);
             return false;
         }
     }
 
     [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.StartENetHost))]
-    private static class ENetHostStartedPatch
+    private static class ENetHostRedirectPatch
     {
-        private static void Postfix(
+        private static bool Prefix(
             NetHostGameService __instance,
+            ushort port,
             int maxClients,
-            NetErrorInfo? __result)
+            ref NetErrorInfo? __result)
         {
-            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled || __result.HasValue)
+            if (!ShouldReplaceHost())
             {
-                return;
+                return true;
             }
 
-            if (RelayConfig.Mode == LinkMode.Relay && RelayConfig.IsUsable)
+            if (RelayConfig.Mode == LinkMode.Relay)
             {
-                RelayHostRuntime.Start(__instance, maxClients);
-                return;
+                __result = Task.Run(() => HostLauncher.StartRelayAsync(__instance, maxClients))
+                    .GetAwaiter()
+                    .GetResult();
+                return false;
             }
 
-            if (RelayConfig.Mode == LinkMode.Lan)
+            ushort bindPort = (ushort)RelayConfig.DirectPort;
+            __result = HostLauncher.StartDirect(__instance, bindPort == 0 ? port : bindPort, maxClients);
+            if (!__result.HasValue && RelayConfig.Mode == LinkMode.Lan)
             {
                 LanBeacon.StartHost(RelayConfig.DirectPort);
             }
+
+            return false;
         }
     }
 
     [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.Disconnect))]
     private static class HostDisconnectPatch
     {
-        private static void Prefix(NetHostGameService __instance)
+        private static void Prefix()
         {
-            RelayHostRuntime.Stop(__instance);
             LanBeacon.Stop();
         }
     }
@@ -138,6 +131,7 @@ internal static class RelayPatches
                 __result = RelayConfig.EffectiveNickname;
                 return false;
             }
+
             return true;
         }
     }
@@ -147,8 +141,7 @@ internal static class RelayPatches
     {
         private static MethodBase? TargetMethod()
         {
-            Type? peerType = typeof(ENetPacketPeer);
-            return peerType.GetMethod(
+            return typeof(ENetPacketPeer).GetMethod(
                 "SetTimeout",
                 BindingFlags.Instance | BindingFlags.Public,
                 binder: null,
@@ -156,22 +149,39 @@ internal static class RelayPatches
                 modifiers: null);
         }
 
-        private static bool Prefix(
-            MethodBase __originalMethod,
-            ref int timeout,
-            ref int timeoutMin,
-            ref int timeoutMax)
+        private static bool Prefix(ref int timeout, ref int timeoutMin, ref int timeoutMax)
         {
-            _ = __originalMethod;
             if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled || RelayConfig.Mode == LinkMode.Steam)
             {
                 return true;
             }
+
             timeout = Math.Max(timeout, 32);
-            timeoutMin = Math.Max(timeoutMin, 15000);
-            timeoutMax = Math.Max(timeoutMax, 90000);
+            timeoutMin = Math.Max(timeoutMin, 45000);
+            timeoutMax = Math.Max(timeoutMax, 60000);
             return true;
         }
     }
-}
 
+    private static bool ShouldReplaceHost() =>
+        ModGuard.AllowsGameplay &&
+        RelayConfig.Enabled &&
+        RelayConfig.Mode != LinkMode.Steam &&
+        (RelayConfig.Mode != LinkMode.Relay || RelayConfig.IsUsable);
+
+    private static async Task<NetErrorInfo?> StartCustomHostAsync(NetHostGameService service, int maxClients)
+    {
+        if (RelayConfig.Mode == LinkMode.Relay)
+        {
+            return await HostLauncher.StartRelayAsync(service, maxClients);
+        }
+
+        NetErrorInfo? error = HostLauncher.StartDirect(service, (ushort)RelayConfig.DirectPort, maxClients);
+        if (!error.HasValue && RelayConfig.Mode == LinkMode.Lan)
+        {
+            LanBeacon.StartHost(RelayConfig.DirectPort);
+        }
+
+        return error;
+    }
+}

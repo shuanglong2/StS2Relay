@@ -1,7 +1,6 @@
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Connection;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
-using MegaCrit.Sts2.Core.Multiplayer.Transport.ENet;
 using MegaCrit.Sts2.Core.Platform;
 
 namespace StS2Relay.Client;
@@ -29,7 +28,7 @@ internal sealed class DirectClientInitializer : IClientConnectionInitializer
     {
         try
         {
-            ENetClient client = new(netService);
+            DirectNetClient client = new(netService);
             netService.Initialize(client, PlatformType.None);
             return await client.ConnectToHost(_netId, _host, (ushort)_port, cancelToken);
         }
@@ -42,5 +41,32 @@ internal sealed class DirectClientInitializer : IClientConnectionInitializer
             RelayLog.Error($"直连 {_host}:{_port} 失败: {error.Message}");
             return new NetErrorInfo(NetError.NoInternet, selfInitiated: false);
         }
+    }
+}
+
+internal sealed class RelayClientInitializer : IClientConnectionInitializer
+{
+    private readonly RelayRoomInfo _room;
+    private readonly ulong _netId;
+    private readonly string _nickname;
+
+    public RelayClientInitializer(RelayRoomInfo room, ulong netId, string nickname)
+    {
+        _room = room;
+        _netId = netId;
+        _nickname = nickname;
+    }
+
+    public PlatformType Platform => PlatformType.None;
+
+    public ulong? GetHostId() => 1;
+
+    public async Task<NetErrorInfo?> Connect(
+        INetClientGameService netService,
+        CancellationToken cancelToken = default)
+    {
+        RelayNetClient client = new(netService, _room, _netId, _nickname);
+        netService.Initialize(client, PlatformType.None);
+        return await client.ConnectAsync(cancelToken);
     }
 }

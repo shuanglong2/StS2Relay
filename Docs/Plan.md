@@ -225,7 +225,7 @@ StS2-Relay/
 ```text
 客机断线
   │
-  ├─ [Level 0] 传输层短暂中断 (<宽限，或 UDP->TCP 热回落成功)
+  ├─ [Level 0] 传输层短暂中断 (<宽限, 默认 5 分钟, 或 UDP->TCP 热回落成功)
   │     └─ 双方显示暂停遮罩(含断线玩家名与倒计时) -> 链路恢复 -> 0 感知继续
   │
   ├─ [判断：当前是否处于战斗中？]
@@ -273,7 +273,7 @@ StS2-Relay/
 
 ### 6.1 丢包预防与微恢复（减少 80% 假不同步）
 1. **`HostChoiceRecovery`（选项结果重拉）**：房主缓存最近 128 条 `NetPlayerChoiceResult`；客机 `WaitForRemoteChoice` 等待超 2 秒时通过不可靠信道主动重拉并预取相邻选项，通过游戏原生 `ReceiveReplayChoice` 注入。
-2. **`EndTurnRecovery`（结束回合防丢包）**：监控 `EndPlayerTurnAction` 与 `ReadyToBeginEnemyTurnAction`，2 秒未入队自动不可靠重试（携带 `UndoActionId` 防撤销竞态）；客机在回合切换瞬间掉线时，房主为保留席位补齐 `ReadyToBeginEnemyTurnAction`，保证战斗平滑到达 `StableRoom` 冻结边界不卡死。
+2. **`EndTurnRecovery`（结束回合防丢包）**：监控本地玩家的 `EndPlayerTurnAction`. 2 秒后若仍在同一回合的出牌阶段, 且该玩家尚未进入结束回合状态, 则在主线程通过 `ActionQueueSynchronizer.RequestEnqueue` 重试. 取消结束回合会立刻作废这次监视, 避免把上一回合的重试打到下一回合. 客机在回合切换瞬间掉线时, 房主为保留席位补齐 `ReadyToBeginEnemyTurnAction`, 保证战斗平滑到达 `StableRoom` 冻结边界不卡死.
 3. **`RoomRewardSync`（房间/事件游标对齐）**：在事件退出与房间切换边界清理残留的已完成 `_receivedChoices` 并对齐游标，消除原版已知的游标偏移不同步。
 
 ### 6.2 事务性原位自愈（精简版 `VanillaCombatReconciler`）

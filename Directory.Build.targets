@@ -1,0 +1,51 @@
+<Project>
+  <PropertyGroup>
+    <RepoRoot Condition="'$(RepoRoot)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)'))</RepoRoot>
+    <PublishRoot>$(RepoRoot)Publish\</PublishRoot>
+    <StageLocalPublish Condition="'$(StageLocalPublish)' == ''">true</StageLocalPublish>
+    <!-- Godot.NET.Sdk 会把输出改到项目旁的 .godot/, 这里强制收回 Build/. -->
+    <BaseOutputPath>$(RepoRoot)Build\bin\$(MSBuildProjectName)\</BaseOutputPath>
+    <OutputPath>$(BaseOutputPath)$(Configuration)\$(TargetFramework)\</OutputPath>
+    <BaseIntermediateOutputPath>$(RepoRoot)Build\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <IntermediateOutputPath>$(BaseIntermediateOutputPath)$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <MSBuildProjectExtensionsPath>$(RepoRoot)Build\obj\$(MSBuildProjectName)\</MSBuildProjectExtensionsPath>
+    <OutDir>$(OutputPath)</OutDir>
+    <TargetDir>$([MSBuild]::EnsureTrailingSlash('$(OutputPath)'))</TargetDir>
+    <TargetPath>$(TargetDir)$(TargetFileName)</TargetPath>
+    <TargetRefPath>$([MSBuild]::EnsureTrailingSlash('$(IntermediateOutputPath)'))ref\$(TargetName)$(TargetExt)</TargetRefPath>
+  </PropertyGroup>
+
+  <Target Name="StageClientPublish"
+          AfterTargets="Build"
+          Condition="'$(MSBuildProjectName)' == 'StS2Relay.Client' and '$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(StageLocalPublish)' == 'true'">
+    <PropertyGroup>
+      <ClientPublishDir>$(PublishRoot)client\sts2relay\</ClientPublishDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(ClientPublishDir)" />
+    <ItemGroup>
+      <ClientPublishFiles Include="$(TargetPath)" />
+      <ClientPublishFiles Include="$(TargetDir)$(TargetName).pdb" Condition="Exists('$(TargetDir)$(TargetName).pdb')" />
+      <ClientPublishFiles Include="$(RepoRoot)Res\sts2relay.json" />
+      <LeakedClientFiles Include="$(TargetDir)sts2.dll;$(TargetDir)0Harmony.dll;$(TargetDir)GodotSharp.dll;$(TargetDir)Steamworks.NET.dll;$(TargetDir)BaseLib.dll;$(TargetDir)StS2Relay.Common.dll" />
+    </ItemGroup>
+    <Error Condition="Exists('%(LeakedClientFiles.Identity)')"
+           Text="模组输出里出现了不应携带的程序集: %(LeakedClientFiles.Identity)" />
+    <Copy SourceFiles="@(ClientPublishFiles)" DestinationFolder="$(ClientPublishDir)" SkipUnchangedFiles="true" />
+    <Message Text="客户端已发布到 $(ClientPublishDir)" Importance="high" />
+  </Target>
+
+  <Target Name="RemoveGodotTempDump"
+          AfterTargets="Build"
+          Condition="'$(MSBuildProjectName)' == 'StS2Relay.Client' and Exists('$(MSBuildProjectDirectory)\.godot')">
+    <RemoveDir Directories="$(MSBuildProjectDirectory)\.godot" />
+  </Target>
+
+  <Target Name="PublishWindowsServer"
+          AfterTargets="Build"
+          Condition="'$(MSBuildProjectName)' == 'StS2Relay.Server' and '$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(StageLocalPublish)' == 'true' and $([MSBuild]::IsOSPlatform('Windows')) and '$(RuntimeIdentifier)' == ''">
+    <MSBuild Projects="$(MSBuildProjectFullPath)"
+             Targets="Publish"
+             Properties="Configuration=$(Configuration);RuntimeIdentifier=win-x64;SelfContained=true;PublishSingleFile=true;IncludeNativeLibrariesForSelfExtract=true;EnableCompressionInSingleFile=true;PublishDir=$(PublishRoot)server\windows-x64\;StageLocalPublish=false" />
+    <Message Text="Windows 服务端已发布到 $(PublishRoot)server\windows-x64\" Importance="high" />
+  </Target>
+</Project>
