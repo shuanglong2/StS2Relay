@@ -4,6 +4,6 @@ namespace StS2Relay.Client;
 
 internal static class RelayBuildInfo
 {
-    public const string ModVersion = "2.4.0";
+    public const string ModVersion = "2.4.1";
     public const int ProtocolVersion = RelayConstants.ProtocolVersion;
 }

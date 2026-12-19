@@ -1,7 +1,7 @@
+using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
-using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Runs;
 
@@ -50,29 +50,87 @@ internal static class HostChoiceRecovery
     {
         private static void Prefix(Player player, uint choiceId)
         {
+            ulong playerId = player.NetId;
             _ = Task.Run(async () =>
             {
                 await Task.Delay(2000);
-                if (TryGet(player.NetId, choiceId, out NetPlayerChoiceResult cached))
+                try
                 {
-                    Apply(player, choiceId, cached);
-                    return;
+                    Callable.From(() => Recover(playerId, choiceId)).CallDeferred();
                 }
-
-                RelayMessageHub.RequestChoice(player.NetId, choiceId);
-                RelayMessageHub.RequestChoice(player.NetId, choiceId + 1);
+                catch
+                {
+                }
             });
         }
     }
 
-    private static void Apply(Player player, uint choiceId, NetPlayerChoiceResult result)
+    private static void Recover(ulong playerId, uint choiceId)
     {
         try
         {
-            RunManager.Instance.PlayerChoiceSynchronizer.ReceiveReplayChoice(player, choiceId, result);
+            if (!IsStillWaiting(playerId, choiceId))
+            {
+                return;
+            }
+
+            Player? player = RunManager.Instance.State?.GetPlayer(playerId);
+            if (player == null)
+            {
+                return;
+            }
+
+            if (TryGet(playerId, choiceId, out NetPlayerChoiceResult cached))
+            {
+                Apply(player, choiceId, cached);
+                return;
+            }
+
+            RelayMessageHub.RequestChoice(playerId, choiceId);
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"重拉选项失败: {error.Message}");
+        }
+    }
+
+    private static bool IsStillWaiting(ulong playerId, uint choiceId)
+    {
+        try
+        {
+            foreach (object item in RunManager.Instance.PlayerChoiceSynchronizer._receivedChoices)
+            {
+                ulong sender = AccessTools.Field(item.GetType(), "senderId")?.GetValue(item) is ulong id ? id : 0;
+                uint choice = AccessTools.Field(item.GetType(), "choiceId")?.GetValue(item) is uint value ? value : 0;
+                object? completion = AccessTools.Field(item.GetType(), "completionSource")?.GetValue(item);
+                bool done = completion is TaskCompletionSource<NetPlayerChoiceResult> source && source.Task.IsCompleted;
+                if (sender == playerId && choice == choiceId && !done)
+                {
+                    return true;
+                }
+            }
         }
         catch
         {
+        }
+
+        return false;
+    }
+
+    public static void Apply(Player player, uint choiceId, NetPlayerChoiceResult result)
+    {
+        try
+        {
+            if (!IsStillWaiting(player.NetId, choiceId))
+            {
+                return;
+            }
+
+            RunManager.Instance.PlayerChoiceSynchronizer.ReceiveReplayChoice(player, choiceId, result);
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"注入重拉选项失败: {error.Message}");
         }
     }
 }

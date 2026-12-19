@@ -11,7 +11,7 @@
     <NoWarn>$(NoWarn);MSB3270;CS0436</NoWarn>
   </PropertyGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(UseGameAssemblies)' == 'true'">
     <PackageReference Include="Krafs.Publicizer" Version="2.3.0">
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
@@ -34,6 +34,21 @@
     <Publicize Include="sts2" IncludeVirtualMembers="false" IncludeCompilerGeneratedMembers="false" />
   </ItemGroup>
 
+  <!-- GitHub Actions 上没有游戏, 改用 Book.StS2.RefLib 0.115.0-beta 对齐 v0.115.0. -->
+  <ItemGroup Condition="'$(UseGameAssemblies)' != 'true'">
+    <PackageReference Include="Krafs.Publicizer" Version="2.3.0">
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <PackageReference Include="Book.StS2.RefLib" Version="0.115.0-beta">
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <PackageReference Include="Steamworks.NET" Version="2024.8.0">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>compile</IncludeAssets>
+    </PackageReference>
+    <Publicize Include="sts2" IncludeVirtualMembers="false" IncludeCompilerGeneratedMembers="false" />
+  </ItemGroup>
+
   <!-- 游戏只加载 sts2relay.dll. 共享源码直接编进客户端, 避免额外依赖程序集. 服务端仍引用 StS2Relay.Common. -->
   <ItemGroup>
     <Compile Include="..\Common\**\*.cs" Link="Common\%(RecursiveDir)%(Filename)%(Extension)" />
@@ -43,7 +58,7 @@
     <None Include="..\..\Res\sts2relay.json" Link="sts2relay.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <Target Name="CheckDependencyPaths">
+  <Target Name="CheckDependencyPaths" Condition="'$(UseGameAssemblies)' == 'true'">
     <Error Text="找不到杀戮尖塔 2 数据目录 '$(Sts2DataDir)'. 请安装游戏, 或传入 /p:Sts2Path=..."
            Condition="'$(Sts2DataDir)' == '' or !Exists('$(Sts2DataDir)')" />
     <Error Text="找不到 sts2.dll: '$(Sts2DataDir)/sts2.dll'"

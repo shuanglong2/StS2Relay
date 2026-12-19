@@ -6,6 +6,7 @@ using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace StS2Relay.Client;
@@ -13,6 +14,10 @@ namespace StS2Relay.Client;
 internal static class EndTurnRecovery
 {
     private static int _watchId;
+    private static bool _executed;
+    private static bool _retried;
+    private static ulong _playerId;
+    private static int _turnNumber;
 
     public static void FillReadySignals()
     {
@@ -23,6 +28,16 @@ internal static class EndTurnRecovery
 
         try
         {
+            if (RunManager.Instance.NetService?.Type != NetGameType.Host)
+            {
+                return;
+            }
+
+            if (!CombatManager.Instance.EndingPlayerTurnPhaseOne)
+            {
+                return;
+            }
+
             foreach (ulong netId in RunManager.Instance.RunLobby?.Players.Select(player => player.id) ?? Array.Empty<ulong>())
             {
                 if (!CombatSeatRetainer.ShouldRetain(netId))
@@ -31,9 +46,9 @@ internal static class EndTurnRecovery
                 }
 
                 Player? player = RunManager.Instance.State?.Players.FirstOrDefault(item => item.NetId == netId);
-                if (player != null && CombatManager.Instance.EndingPlayerTurnPhaseOne)
+                if (player != null)
                 {
-                    RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(new ReadyToBeginEnemyTurnAction(player));
+                    RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new ReadyToBeginEnemyTurnAction(player));
                 }
             }
         }
@@ -50,14 +65,33 @@ internal static class EndTurnRecovery
             return;
         }
 
+        if (!_executed && _playerId == player.NetId && _turnNumber == turnNumber && _watchId != 0)
+        {
+            return;
+        }
+
+        _playerId = player.NetId;
+        _turnNumber = turnNumber;
+        _executed = false;
+        _retried = false;
         int watchId = ++_watchId;
         _ = WatchAsync(watchId, player, turnNumber);
+    }
+
+    private static void MarkExecuted(Player player, int turnNumber)
+    {
+        if (LocalContext.IsMe(player) && player.NetId == _playerId && turnNumber == _turnNumber)
+        {
+            _executed = true;
+            _watchId++;
+        }
     }
 
     private static void Cancel(Player player)
     {
         if (LocalContext.IsMe(player))
         {
+            _executed = true;
             _watchId++;
         }
     }
@@ -76,14 +110,16 @@ internal static class EndTurnRecovery
 
     private static void TryRetry(int watchId, Player player, int turnNumber)
     {
-        if (watchId != _watchId)
+        if (watchId != _watchId || _executed || _retried)
         {
             return;
         }
 
         try
         {
-            if (!CombatManager.Instance.IsInProgress ||
+            if (!LocalContext.IsMe(player) ||
+                player.NetId != _playerId ||
+                !CombatManager.Instance.IsInProgress ||
                 CombatManager.Instance.EndingPlayerTurnPhaseOne ||
                 RunManager.Instance.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
             {
@@ -101,6 +137,7 @@ internal static class EndTurnRecovery
                 return;
             }
 
+            _retried = true;
             RelayLog.Info("结束回合动作超时未完成, 正在重试.");
             RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new EndPlayerTurnAction(player, turnNumber));
         }
@@ -116,10 +153,28 @@ internal static class EndTurnRecovery
         private static void Postfix() => FillReadySignals();
     }
 
-    [HarmonyPatch(typeof(EndPlayerTurnAction), MethodType.Constructor, typeof(Player), typeof(int))]
-    private static class EndTurnPatch
+    [HarmonyPatch(typeof(ActionQueueSynchronizer), nameof(ActionQueueSynchronizer.RequestEnqueue))]
+    private static class RequestEnqueuePatch
     {
-        private static void Postfix(Player player, int turnNumber) => Watch(player, turnNumber);
+        private static void Postfix(GameAction action)
+        {
+            switch (action)
+            {
+                case EndPlayerTurnAction end:
+                    Watch(end._player, end._turnNumber);
+                    break;
+                case UndoEndPlayerTurnAction undo:
+                    Cancel(undo._player);
+                    break;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(EndPlayerTurnAction), "ExecuteAction")]
+    private static class ExecutePatch
+    {
+        private static void Postfix(EndPlayerTurnAction __instance) =>
+            MarkExecuted(__instance._player, __instance._turnNumber);
     }
 
     [HarmonyPatch(typeof(UndoEndPlayerTurnAction), MethodType.Constructor, typeof(Player), typeof(int))]

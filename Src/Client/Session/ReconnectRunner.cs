@@ -61,14 +61,6 @@ internal static class ReconnectRunner
                 ReconnectTicketStore.Clear();
                 ReconnectOverlay.Hide();
                 SessionCoordinator.Release(HoldKind.CombatReconnectHold);
-                try
-                {
-                    RunManager.Instance.ChecksumTracker.GenerateChecksum("rejoin-ready", null);
-                }
-                catch
-                {
-                }
-
                 return true;
             }
             catch (Exception error)
@@ -336,14 +328,6 @@ internal static class ReconnectRunner
 
                             ReconnectOverlay.Hide();
                             RelayLog.Info("战中重连已热替换客机连接.");
-                            try
-                            {
-                                RunManager.Instance.ChecksumTracker.GenerateChecksum("rejoin-ready", null);
-                            }
-                            catch
-                            {
-                            }
-
                             return;
                         }
 
@@ -422,7 +406,12 @@ internal static class ReconnectRunner
 
         if (RelayConfig.Mode == LinkMode.Steam)
         {
-            return new DirectClientInitializer(ticket.Host, ticket.Port, ticket.NetId);
+            if (ulong.TryParse(ticket.RoomId, out ulong lobbyId) && lobbyId != 0)
+            {
+                return SteamClientConnectionInitializer.FromLobby(lobbyId);
+            }
+
+            throw new InvalidOperationException("Steam 重连票据缺少大厅 ID.");
         }
 
         return new DirectClientInitializer(ticket.Host, ticket.Port, ticket.NetId);

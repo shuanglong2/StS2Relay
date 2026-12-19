@@ -277,19 +277,68 @@ function Ensure-OriginLive
     Ensure-RelayConfig "client" "DebugClient" "10002"
 }
 
+function Get-RoleLogPath([string]$Role)
+{
+    return Join-Path $script:LiveRoot "logs\$Role-godot.log"
+}
+
+function Follow-LiveLog([string]$LogFile, $Process)
+{
+    Write-Live "实时日志: $LogFile"
+    Write-Live "关闭本窗口不会停止游戏. 按 Ctrl+C 只结束日志跟随."
+    $offset = 0
+    while ($true)
+    {
+        if (Test-Path $LogFile)
+        {
+            $stream = [IO.File]::Open($LogFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            try
+            {
+                if ($stream.Length -lt $offset)
+                {
+                    $offset = 0
+                }
+
+                $stream.Seek($offset, [IO.SeekOrigin]::Begin) | Out-Null
+                $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)
+                $chunk = $reader.ReadToEnd()
+                if ($chunk.Length -gt 0)
+                {
+                    Write-Host $chunk -NoNewline
+                }
+
+                $offset = $stream.Position
+                $reader.Dispose()
+            }
+            finally
+            {
+                $stream.Dispose()
+            }
+        }
+
+        if ($Process -and $Process.HasExited)
+        {
+            break
+        }
+
+        Start-Sleep -Milliseconds 250
+    }
+}
+
 function Start-OriginRole([string]$Role, [string]$Position)
 {
     Ensure-OriginLive
     $exe = Get-RoleExe $Role
     $running = Get-OriginLiveProcess $exe
+    $logFile = Get-RoleLogPath $Role
     if ($running)
     {
         Write-Live "$Role 已在运行, PID $($running.Id)."
+        Follow-LiveLog $logFile $running
         return $running
     }
 
     Ensure-ClientMod $Role
-    $logFile = Join-Path $script:LiveRoot "logs\$Role-godot.log"
     Remove-Item $logFile -ErrorAction SilentlyContinue
 
     $oldAppData = $env:APPDATA
@@ -334,6 +383,6 @@ function Start-OriginRole([string]$Role, [string]$Position)
     }
 
     Write-Live "$Role 已启动, PID $($process.Id)."
-    Write-Live "日志: $logFile"
+    Follow-LiveLog $logFile $process
     return $process
 }

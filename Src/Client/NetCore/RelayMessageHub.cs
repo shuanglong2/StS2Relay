@@ -1,3 +1,4 @@
+using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -84,7 +85,7 @@ internal static class RelayMessageHub
         ReplayChunks.Clear();
         service.SendMessage(default(ZRelayReplayRequestMessage));
         Task finished = await Task.WhenAny(_replayWait.Task, Task.Delay(timeout));
-        return finished == _replayWait.Task ? await _replayWait.Task : CombatReplayRebuild.CaptureHostReplay();
+        return finished == _replayWait.Task ? await _replayWait.Task : null;
     }
 
     public static void BroadcastSeat(ulong playerId, bool retain, string name)
@@ -153,12 +154,17 @@ internal static class RelayMessageHub
 
     private static void OnHealSnapshot(ZRelayHealSnapshotMessage message, ulong _)
     {
-        bool ok = VanillaCombatReconciler.ApplySnapshot(message.Snapshot);
-        SendHealAck(message.ChecksumId, ok);
-        if (ok)
+        uint checksumId = message.ChecksumId;
+        NetFullCombatState snapshot = message.Snapshot;
+        Callable.From(() =>
         {
-            SessionCoordinator.Release(HoldKind.DesyncHealingHold);
-        }
+            bool ok = VanillaCombatReconciler.ApplySnapshot(snapshot);
+            SendHealAck(checksumId, ok);
+            if (ok)
+            {
+                SessionCoordinator.Release(HoldKind.DesyncHealingHold);
+            }
+        }).CallDeferred();
     }
 
     private static void OnHealAck(ZRelayHealAckMessage message, ulong senderId)
@@ -171,6 +177,8 @@ internal static class RelayMessageHub
             return;
         }
 
+        SessionCoordinator.Release(HoldKind.DesyncHealingHold);
+        ReconnectOverlay.Hide();
         RelayLog.Warn($"客机 {senderId} 原位修复失败, 将尝试战斗回放重建.");
     }
 
@@ -266,7 +274,9 @@ internal static class RelayMessageHub
             Player? player = RunManager.Instance.State?.GetPlayer(message.PlayerId);
             if (player != null)
             {
-                RunManager.Instance.PlayerChoiceSynchronizer.ReceiveReplayChoice(player, message.ChoiceId, message.Result);
+                uint choiceId = message.ChoiceId;
+                NetPlayerChoiceResult result = message.Result;
+                Callable.From(() => HostChoiceRecovery.Apply(player, choiceId, result)).CallDeferred();
             }
         }
         catch (Exception error)

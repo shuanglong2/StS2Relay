@@ -40,5 +40,6 @@
   <PropertyGroup>
     <GodotSharpPath Condition="Exists('$(Sts2DataDir)/GodotSharp.dll')">$(Sts2DataDir)/GodotSharp.dll</GodotSharpPath>
     <GodotSharpPath Condition="'$(GodotSharpPath)' == '' and Exists('$(Sts2Path)/GodotSharp.dll')">$(Sts2Path)/GodotSharp.dll</GodotSharpPath>
+    <UseGameAssemblies Condition="'$(Sts2DataDir)' != '' and Exists('$(Sts2DataDir)/sts2.dll') and Exists('$(Sts2DataDir)/0Harmony.dll') and '$(GodotSharpPath)' != ''">true</UseGameAssemblies>
   </PropertyGroup>
 </Project>
