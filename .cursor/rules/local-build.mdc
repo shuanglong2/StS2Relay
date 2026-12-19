@@ -1,0 +1,26 @@
+---
+description: 本项目使用本地编译与调试, 覆盖全局 GitHub Actions 云编译规则
+alwaysApply: true
+---
+
+# 本地编译与调试
+
+本仓库忽略全局规则里“禁止本地编译、必须走 GitHub Actions 云编译”的要求. 在本项目中按下面方式工作:
+
+- 使用本机 `dotnet` 编译、测试、格式检查和调试.
+- NuGet 包放到仓库内 `Packages/`.
+- 中间产物与编译输出放到 `Build/` (`Directory.Build.props` / `Directory.Build.targets` 已固定该路径).
+- 可运行产物放到 `Publish/`: 客户端 `Publish/client/sts2relay/`, Windows 服务端 `Publish/server/windows-x64/`, Windows 网关 `Publish/gateway/windows-x64/`.
+- Origin 双开调试环境在 `Build/origin-live/`, 日志在 `Build/origin-live/logs/`.
+- 客户端对照本机游戏或 Origin 的 `sts2.dll` 编译; 需要时传 `/p:Sts2Path=...`.
+- 不要主动触发、等待或下载 GitHub Actions, 除非用户明确要求改回云编译.
+- 提交时不要把 Cursor 写成 contributor.
+
+常用命令:
+
+```powershell
+dotnet restore StS2Relay.sln
+dotnet build StS2Relay.sln -c Release
+dotnet test Test/StS2Relay.Tests/StS2Relay.Tests.csproj -c Release
+dotnet format StS2Relay.sln --verify-no-changes --no-restore
+```

@@ -82,7 +82,7 @@ internal struct ZRelayReplayChunkMessage : INetMessage, IPacketSerializable
     public bool ShouldBroadcast => false;
     public NetTransferMode Mode => NetTransferMode.Reliable;
     public LogLevel LogLevel => LogLevel.Info;
-    public bool ShouldBuffer => false;
+    public bool ShouldBuffer => true;
 
     public ZRelayReplayChunkMessage()
     {

@@ -1,17 +1,23 @@
+using System.Reflection;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Connection;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
+using MegaCrit.Sts2.Core.Multiplayer.Game.PeerInput;
+using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Multiplayer;
+using MegaCrit.Sts2.Core.Nodes.Reaction;
 using MegaCrit.Sts2.Core.Nodes.Screens.Blitz;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.CustomRun;
@@ -30,6 +36,20 @@ namespace StS2Relay.Client;
 internal static class ReconnectRunner
 {
     private static int _reconnecting;
+    private static readonly MethodInfo? HandlePeerInputMethod =
+        AccessTools.Method(typeof(PeerInputSynchronizer), "HandlePeerInputMessage");
+    private static readonly MethodInfo? AddCursorMethod =
+        AccessTools.Method(typeof(NRemoteMouseCursorContainer), "AddCursor");
+    private static readonly MethodInfo? GetCursorMethod =
+        AccessTools.Method(typeof(NRemoteMouseCursorContainer), "GetCursor");
+    private static readonly FieldInfo? CursorSynchronizerField =
+        AccessTools.Field(typeof(NRemoteMouseCursorContainer), "_synchronizer");
+    private static readonly FieldInfo? ReactionSynchronizerField =
+        AccessTools.Field(typeof(NReactionContainer), "_synchronizer");
+    private static readonly MethodInfo? RefreshConnectedStateMethod =
+        AccessTools.Method(typeof(NMultiplayerPlayerState), "RefreshConnectedState", Type.EmptyTypes);
+    private static MessageHandlerDelegate<PeerInputMessage>? _peerInputHandler;
+    private static PeerInputSynchronizer? _boundPeerInput;
 
     public static async Task<bool> LoadRejoinAsync(INetGameService netService, ClientRejoinResponseMessage response)
     {
@@ -102,6 +122,7 @@ internal static class ReconnectRunner
                     game.RemoteCursorContainer.Initialize(
                         RunManager.Instance.InputSynchronizer,
                         RunManager.Instance.RunLobby.PlayerIds);
+                    EnsureRemoteCursors(game.RemoteCursorContainer, RunManager.Instance.RunLobby.PlayerIds);
                     game.ReactionContainer.InitializeNetworking(netService);
                 }
 
@@ -201,26 +222,12 @@ internal static class ReconnectRunner
                 return true;
             }
 
-            NetError reason = info.GetReason();
-            if (info.SelfInitiated ||
-                reason is NetError.Quit
-                    or NetError.QuitGameOver
-                    or NetError.HostAbandoned
-                    or NetError.Kicked
-                    or NetError.VersionMismatch
-                    or NetError.ModMismatch
-                    or NetError.InvalidJoin
-                    or NetError.RunInProgress)
+            if (!ShouldHoldVisualSync(info))
             {
                 return true;
             }
 
-            if (RunManager.Instance.IsAbandoned || RunManager.Instance.State?.IsGameOver == true)
-            {
-                return true;
-            }
-
-            RelayLog.Warn($"本地连接中断, 开始自动重连: {reason}");
+            RelayLog.Warn($"本地连接中断, 开始自动重连: {info.GetReason()}");
             SaveTicket();
             _ = TryReconnectFromRunAsync();
             return false;
@@ -246,7 +253,9 @@ internal static class ReconnectRunner
             if (result.sessionState == RunSessionState.Running && result.rejoinResponse.HasValue)
             {
                 SaveTicket();
-                if (!await LoadRejoinAsync(joinFlow.NetService, result.rejoinResponse.Value))
+                if (!await NetUpdatePump.PumpUntilAsync(
+                        joinFlow.NetService,
+                        () => LoadRejoinAsync(joinFlow.NetService, result.rejoinResponse.Value)))
                 {
                     joinFlow.NetService.Disconnect(NetError.InternalError);
                     RelayUi.ShowMessage("重连失败", "无法从房主恢复当前对局状态, 请重试.");
@@ -394,6 +403,157 @@ internal static class ReconnectRunner
         return true;
     }
 
+    internal static bool ShouldHoldVisualSync(NetErrorInfo info)
+    {
+        if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled)
+        {
+            return false;
+        }
+
+        NetError reason = info.GetReason();
+        if (info.SelfInitiated ||
+            reason is NetError.Quit
+                or NetError.QuitGameOver
+                or NetError.HostAbandoned
+                or NetError.Kicked
+                or NetError.VersionMismatch
+                or NetError.ModMismatch
+                or NetError.InvalidJoin
+                or NetError.RunInProgress)
+        {
+            return false;
+        }
+
+        if (!RunManager.Instance.IsInProgress ||
+            RunManager.Instance.IsAbandoned ||
+            RunManager.Instance.State?.IsGameOver == true)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static void RestoreLiveVisualSync(INetGameService live)
+    {
+        try
+        {
+            NGame? game = NGame.Instance;
+            RunLobby? lobby = RunManager.Instance.RunLobby;
+            PeerInputSynchronizer? sync = RunManager.Instance.InputSynchronizer;
+            if (game == null || lobby == null || sync == null)
+            {
+                return;
+            }
+
+            object? cursorSync = CursorSynchronizerField?.GetValue(game.RemoteCursorContainer);
+            if (cursorSync == null)
+            {
+                RebindPeerInputHandler(live, sync);
+                game.RemoteCursorContainer.Initialize(sync, lobby.PlayerIds);
+            }
+
+            EnsureRemoteCursors(game.RemoteCursorContainer, lobby.PlayerIds);
+
+            object? reactionSync = ReactionSynchronizerField?.GetValue(game.ReactionContainer);
+            if (reactionSync == null)
+            {
+                game.ReactionContainer.InitializeNetworking(live);
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"恢复光标与表情同步失败: {error.Message}");
+        }
+    }
+
+    private static void RebindPeerInputHandler(INetGameService live, PeerInputSynchronizer sync)
+    {
+        if (HandlePeerInputMethod == null)
+        {
+            return;
+        }
+
+        if (_peerInputHandler != null)
+        {
+            live.UnregisterMessageHandler(_peerInputHandler);
+        }
+
+        _boundPeerInput = sync;
+        _peerInputHandler = (MessageHandlerDelegate<PeerInputMessage>)Delegate.CreateDelegate(
+            typeof(MessageHandlerDelegate<PeerInputMessage>),
+            sync,
+            HandlePeerInputMethod);
+        live.RegisterMessageHandler(_peerInputHandler);
+    }
+
+    private static void EnsureRemoteCursors(NRemoteMouseCursorContainer container, IEnumerable<ulong> playerIds)
+    {
+        if (AddCursorMethod == null)
+        {
+            return;
+        }
+
+        foreach (ulong playerId in playerIds)
+        {
+            AddCursorMethod.Invoke(container, new object[] { playerId });
+        }
+    }
+
+    [HarmonyPatch(typeof(NRemoteMouseCursorContainer), "NetServiceDisconnected")]
+    private static class CursorDisconnectHoldPatch
+    {
+        private static bool Prefix(NetErrorInfo __0) => !ShouldHoldVisualSync(__0);
+    }
+
+    [HarmonyPatch(typeof(NReactionContainer), "NetServiceDisconnected")]
+    private static class ReactionDisconnectHoldPatch
+    {
+        private static bool Prefix(NetErrorInfo __0) => !ShouldHoldVisualSync(__0);
+    }
+
+    [HarmonyPatch(typeof(NRemoteMouseCursorContainer), "OnInputStateChanged")]
+    private static class CursorStateChangedPatch
+    {
+        private static void Prefix(NRemoteMouseCursorContainer __instance, ulong playerId)
+        {
+            try
+            {
+                if (CursorSynchronizerField?.GetValue(__instance) is not PeerInputSynchronizer sync ||
+                    playerId == sync.NetService.NetId ||
+                    GetCursorMethod == null ||
+                    AddCursorMethod == null)
+                {
+                    return;
+                }
+
+                if (GetCursorMethod.Invoke(__instance, new object[] { playerId }) == null)
+                {
+                    AddCursorMethod.Invoke(__instance, new object[] { playerId });
+                }
+            }
+            catch (Exception error)
+            {
+                RelayLog.Warn($"补齐远端光标失败: {error.Message}");
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(RunLobby), "OnDisconnected")]
+    private static class ClientLobbyDisconnectPatch
+    {
+        private static void Postfix(NetErrorInfo __0)
+        {
+            INetGameService? live = RunManager.Instance.NetService;
+            if (live == null || live.Type != NetGameType.Client || !ShouldHoldVisualSync(__0))
+            {
+                return;
+            }
+
+            RestoreClientLobbyRosterFromRun(live);
+        }
+    }
+
     private static void RestoreClientLobbyRoster(INetGameService liveService, SerializableRun save)
     {
         try
@@ -407,21 +567,70 @@ internal static class ReconnectRunner
             bool isModded = liveService.LocalVersion.IsModded();
             foreach (SerializablePlayer saved in save.Players)
             {
-                if (lobby.Players.Any(existing => existing.id == saved.NetId))
-                {
-                    continue;
-                }
-
-                lobby.Players.Add(new RunLobbyPlayer
-                {
-                    id = saved.NetId,
-                    isModded = isModded
-                });
+                AddLobbyPlayer(lobby, saved.NetId, isModded);
             }
+
+            RefreshLobbyConnectedUi();
         }
         catch (Exception error)
         {
             RelayLog.Warn($"恢复客机大厅成员列表失败: {error.Message}");
+        }
+    }
+
+    private static void RestoreClientLobbyRosterFromRun(INetGameService liveService)
+    {
+        try
+        {
+            RunLobby? lobby = RunManager.Instance.RunLobby;
+            RunState? state = RunManager.Instance.State;
+            if (lobby == null || state == null)
+            {
+                return;
+            }
+
+            bool isModded = liveService.LocalVersion.IsModded();
+            foreach (Player player in state.Players)
+            {
+                AddLobbyPlayer(lobby, player.NetId, isModded);
+            }
+
+            RefreshLobbyConnectedUi();
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"恢复客机大厅成员列表失败: {error.Message}");
+        }
+    }
+
+    private static void AddLobbyPlayer(RunLobby lobby, ulong netId, bool isModded)
+    {
+        if (lobby.Players.Any(existing => existing.id == netId))
+        {
+            return;
+        }
+
+        lobby.Players.Add(new RunLobbyPlayer
+        {
+            id = netId,
+            isModded = isModded
+        });
+    }
+
+    private static void RefreshLobbyConnectedUi()
+    {
+        NMultiplayerPlayerStateContainer? container = NRun.Instance?.GlobalUi?.MultiplayerPlayerContainer;
+        if (container == null || RefreshConnectedStateMethod == null)
+        {
+            return;
+        }
+
+        foreach (Node child in container.GetChildren())
+        {
+            if (child is NMultiplayerPlayerState state)
+            {
+                RefreshConnectedStateMethod.Invoke(state, null);
+            }
         }
     }
 
@@ -464,6 +673,7 @@ internal static class ReconnectRunner
                             AttachRejoinService(joinFlow.NetService, rejoin.serializableRun))
                         {
                             INetGameService live = RunManager.Instance.NetService!;
+                            RestoreLiveVisualSync(live);
                             RelayMessageHub.ApplyCachedCursorSync();
                             if (!VanillaCombatReconciler.MatchesCurrentState(rejoin.combatState) &&
                                 !VanillaCombatReconciler.ApplySnapshot(rejoin.combatState))
@@ -482,7 +692,9 @@ internal static class ReconnectRunner
 
                         lease.Dispose();
                         lease = null;
-                        await LoadRejoinAsync(joinFlow.NetService, rejoin);
+                        await NetUpdatePump.PumpUntilAsync(
+                            joinFlow.NetService,
+                            () => LoadRejoinAsync(joinFlow.NetService, rejoin));
                         return;
                     }
 

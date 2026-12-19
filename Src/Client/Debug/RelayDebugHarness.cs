@@ -8,11 +8,16 @@ using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
+using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Events;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Runs;
 using StS2Relay.Common;
@@ -129,6 +134,10 @@ internal partial class RelayDebugPump : Node
     private bool _readySent;
     private string _lastCommand = string.Empty;
     private string _phase = "boot";
+    private readonly HashSet<ulong> _clickedCards = new();
+    private ulong _cardScreenId;
+    private MapCoord? _votedFrom;
+    private MapCoord? _combatCoord;
 
     public override void _Process(double delta)
     {
@@ -157,6 +166,7 @@ internal partial class RelayDebugPump : Node
         if (CombatManager.Instance.IsInProgress)
         {
             _phase = "combat";
+            _combatCoord = RunManager.Instance.State?.CurrentMapCoord;
             ReconnectRunner.SaveTicket();
             return;
         }
@@ -172,6 +182,11 @@ internal partial class RelayDebugPump : Node
         if (NRun.Instance != null)
         {
             _phase = "run";
+            if (TryCardSelect())
+            {
+                return;
+            }
+
             TryEvent();
             TryProceed();
             TryMapVote();
@@ -271,6 +286,91 @@ internal partial class RelayDebugPump : Node
         RelayLog.Info("调试: 角色选择已准备.");
     }
 
+    private bool TryCardSelect()
+    {
+        Node? root = NGame.Instance;
+        if (root == null)
+        {
+            return false;
+        }
+
+        foreach (NChooseACardSelectionScreen choose in FindAll<NChooseACardSelectionScreen>(root))
+        {
+            if (!GodotObject.IsInstanceValid(choose) || !choose.Visible || !choose.IsVisibleInTree())
+            {
+                continue;
+            }
+
+            NGridCardHolder? card = FindAll<NGridCardHolder>(choose)
+                .FirstOrDefault(holder => GodotObject.IsInstanceValid(holder) && holder.Visible);
+            card?.EmitSignal(NCardHolder.SignalName.Pressed, card);
+            return true;
+        }
+
+        foreach (NChooseARelicSelection relics in FindAll<NChooseARelicSelection>(root))
+        {
+            if (!GodotObject.IsInstanceValid(relics) || !relics.Visible || !relics.IsVisibleInTree())
+            {
+                continue;
+            }
+
+            NClickableControl? relic = FindAll<NClickableControl>(relics)
+                .FirstOrDefault(button => button.Visible && button.IsEnabled);
+            relic?.ForceClick();
+            return true;
+        }
+
+        foreach (NCardGridSelectionScreen screen in FindAll<NCardGridSelectionScreen>(root))
+        {
+            if (!GodotObject.IsInstanceValid(screen) || !screen.Visible || !screen.IsVisibleInTree())
+            {
+                continue;
+            }
+
+            ulong screenId = screen.GetInstanceId();
+            if (_cardScreenId != screenId)
+            {
+                _cardScreenId = screenId;
+                _clickedCards.Clear();
+            }
+
+            Control? preview = screen.GetNodeOrNull<Control>("%PreviewContainer")
+                ?? screen.FindChild("*Preview*", recursive: true, owned: false) as Control;
+            if (preview != null && preview.Visible)
+            {
+                NConfirmButton? previewConfirm = FindAll<NConfirmButton>(preview)
+                    .FirstOrDefault(button => button.Visible && button.IsEnabled);
+                previewConfirm?.ForceClick();
+                return true;
+            }
+
+            NConfirmButton? confirm = FindAll<NConfirmButton>(screen)
+                .FirstOrDefault(button => button.Visible && button.IsEnabled);
+            if (confirm != null)
+            {
+                confirm.ForceClick();
+                return true;
+            }
+
+            NGridCardHolder? card = FindAll<NGridCardHolder>(screen)
+                .FirstOrDefault(holder =>
+                    GodotObject.IsInstanceValid(holder) &&
+                    holder.Visible &&
+                    !_clickedCards.Contains(holder.GetInstanceId()));
+            if (card != null)
+            {
+                _clickedCards.Add(card.GetInstanceId());
+                card.EmitSignal(NCardHolder.SignalName.Pressed, card);
+            }
+
+            return true;
+        }
+
+        _cardScreenId = 0;
+        _clickedCards.Clear();
+        return false;
+    }
+
     private void TryEvent()
     {
         NRun? run = NRun.Instance;
@@ -311,10 +411,30 @@ internal partial class RelayDebugPump : Node
 
     private void TryMapVote()
     {
+        if (NCombatRoom.Instance != null)
+        {
+            return;
+        }
+
         NMapScreen? map = NMapScreen.Instance;
         if (map == null || !map.IsOpen || !map.IsTravelEnabled)
         {
             return;
+        }
+
+        MapCoord? current = RunManager.Instance.State?.CurrentMapCoord;
+        if (_votedFrom.HasValue && current.HasValue && _votedFrom.Value.Equals(current.Value))
+        {
+            return;
+        }
+
+        MapPointType? pointType = RunManager.Instance.State?.CurrentMapPoint?.PointType;
+        if (pointType is MapPointType.Monster or MapPointType.Elite or MapPointType.Boss)
+        {
+            if (!_combatCoord.HasValue || !current.HasValue || !_combatCoord.Value.Equals(current.Value))
+            {
+                return;
+            }
         }
 
         List<NMapPoint> points = FindAll<NMapPoint>(map)
@@ -326,6 +446,7 @@ internal partial class RelayDebugPump : Node
         }
 
         NMapPoint choice = points.FirstOrDefault(point => point.Point.PointType == MapPointType.Monster) ?? points[0];
+        _votedFrom = current;
         choice.ForceClick();
     }
 
@@ -364,7 +485,23 @@ internal partial class RelayDebugPump : Node
             case "checksum-now":
                 ForceChecksum();
                 break;
+            case "end-turn":
+                TryEndTurn();
+                break;
         }
+    }
+
+    private static void TryEndTurn()
+    {
+        NEndTurnButton? button = NCombatRoom.Instance?.Ui?.EndTurnButton;
+        if (button == null || !GodotObject.IsInstanceValid(button))
+        {
+            RelayLog.Warn("调试: 当前没有结束回合按钮.");
+            return;
+        }
+
+        button.CallReleaseLogic();
+        RelayLog.Info("调试: 已请求结束回合.");
     }
 
     private void WriteStatus()

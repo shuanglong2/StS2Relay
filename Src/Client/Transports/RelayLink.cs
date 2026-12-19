@@ -100,10 +100,25 @@ internal sealed class RelayLink : IAsyncDisposable
         }
 
         _cts = new CancellationTokenSource();
-        AddressFamily family = _tcp.Client.RemoteEndPoint?.AddressFamily ?? AddressFamily.InterNetwork;
-        _udp = new UdpClient(family);
-        _udp.Connect(_host, _port);
-        _mode = await ProbeUdpAsync(cancellationToken).ConfigureAwait(false) ? RelayDataMode.Udp : RelayDataMode.Tcp;
+        try
+        {
+            _udp = RelayApi.ConnectUdp(_host, _port, _tcp.Client.RemoteEndPoint);
+            _mode = await ProbeUdpAsync(cancellationToken).ConfigureAwait(false) ? RelayDataMode.Udp : RelayDataMode.Tcp;
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"UDP 通道建立失败, 继续使用 TCP: {error.Message}");
+            try
+            {
+                _udp?.Dispose();
+            }
+            catch
+            {
+            }
+
+            _udp = null;
+            _mode = RelayDataMode.Tcp;
+        }
         _controlAlive = true;
         _tcpTask = Task.Run(() => TcpLoopAsync(_cts.Token));
         _udpTask = Task.Run(() => UdpLoopAsync(_cts.Token));

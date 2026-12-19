@@ -127,6 +127,33 @@ internal sealed class RelayServer
         }
     }
 
+    public void RequestStop()
+    {
+        try
+        {
+            _cts.Cancel();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _tcp.Stop();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _udp.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
     public async Task RunAsync(CancellationToken externalCancellation)
     {
         using CancellationTokenRegistration registration =
@@ -151,8 +178,22 @@ internal sealed class RelayServer
         }
         finally
         {
-            _tcp.Stop();
-            _udp.Dispose();
+            try
+            {
+                _tcp.Stop();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _udp.Dispose();
+            }
+            catch
+            {
+            }
+
             await BestEffortAsync(tcpTask);
             await BestEffortAsync(udpTask);
             await BestEffortAsync(stateTask);

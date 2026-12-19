@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Net.Sockets;
 
@@ -5,6 +6,10 @@ namespace StS2Relay.Server;
 
 internal static class Program
 {
+    private static readonly ConsoleCtrlDelegate ConsoleHandler = OnConsoleCtrl;
+    private static CancellationTokenSource? _lifetime;
+    private static RelayServer? _server;
+
     public static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
@@ -31,15 +36,18 @@ internal static class Program
         Console.WriteLine($"配置文件：{Path.GetFullPath(configPath)}");
 
         using CancellationTokenSource cancellation = new();
+        _lifetime = cancellation;
         Console.CancelKeyPress += (_, eventArgs) =>
         {
             eventArgs.Cancel = true;
-            cancellation.Cancel();
+            RequestStop();
         };
+        AttachConsoleCloseHandler();
 
         try
         {
             RelayServer server = new(config);
+            _server = server;
             await server.RunAsync(cancellation.Token);
             return 0;
         }
@@ -54,6 +62,54 @@ internal static class Program
             Console.Error.WriteLine(error);
             return 1;
         }
+        finally
+        {
+            _server = null;
+            _lifetime = null;
+        }
     }
+
+    private static void AttachConsoleCloseHandler()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            SetConsoleCtrlHandler(ConsoleHandler, true);
+        }
+    }
+
+    private static bool OnConsoleCtrl(int ctrlType)
+    {
+        if (ctrlType is not (0 or 1 or 2 or 5 or 6))
+        {
+            return false;
+        }
+
+        RequestStop();
+        if (ctrlType is 2 or 5 or 6)
+        {
+            Thread.Sleep(800);
+            Environment.Exit(0);
+        }
+
+        return true;
+    }
+
+    private static void RequestStop()
+    {
+        try
+        {
+            _lifetime?.Cancel();
+        }
+        catch
+        {
+        }
+
+        _server?.RequestStop();
+    }
+
+    private delegate bool ConsoleCtrlDelegate(int ctrlType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
 }
 

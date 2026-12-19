@@ -10,6 +10,7 @@ internal sealed class RelayNetHost : NetHost
 {
     private readonly ConcurrentQueue<Action> _mainThread = new();
     private readonly Queue<(ulong Sender, byte[] Payload, NetTransferMode Mode, int Channel)> _deferred = new();
+    private int _delivering;
     private readonly HashSet<ulong> _peers = new();
     private RelayLink? _link;
     private bool _connected;
@@ -115,14 +116,31 @@ internal sealed class RelayNetHost : NetHost
 
     private void DeliverPacket(ulong sender, byte[] payload, NetTransferMode mode, int channel)
     {
-        if (!HandshakeGate.IsHandshakePacket(payload) && HandshakeGate.IsHandshaking(_handler, sender))
+        if (_delivering > 0)
         {
             _deferred.Enqueue((sender, payload, mode, channel));
             return;
         }
 
-        _handler.OnPacketReceived(sender, payload, mode, channel);
-        FlushDeferred();
+        _delivering++;
+        try
+        {
+            if (!HandshakeGate.IsHandshakePacket(payload) && HandshakeGate.IsHandshaking(_handler, sender))
+            {
+                _deferred.Enqueue((sender, payload, mode, channel));
+                return;
+            }
+
+            _handler.OnPacketReceived(sender, payload, mode, channel);
+        }
+        finally
+        {
+            _delivering--;
+            if (_delivering == 0)
+            {
+                FlushDeferred();
+            }
+        }
     }
 
     private void FlushDeferred()
@@ -137,7 +155,15 @@ internal sealed class RelayNetHost : NetHost
                 continue;
             }
 
-            _handler.OnPacketReceived(sender, payload, mode, channel);
+            _delivering++;
+            try
+            {
+                _handler.OnPacketReceived(sender, payload, mode, channel);
+            }
+            finally
+            {
+                _delivering--;
+            }
         }
     }
 

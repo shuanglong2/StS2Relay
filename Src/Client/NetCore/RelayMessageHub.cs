@@ -126,8 +126,16 @@ internal static class RelayMessageHub
         }
 
         service.SendMessage(new ZRelayReplayRequestMessage { RequestId = requestId });
-        Task finished = await Task.WhenAny(wait.Task, Task.Delay(timeout));
-        return finished == wait.Task ? await wait.Task : null;
+        Task finished = await NetUpdatePump.PumpUntilAsync(
+            service,
+            () => Task.WhenAny(wait.Task, Task.Delay(timeout)));
+        if (finished != wait.Task)
+        {
+            RelayLog.Warn("等待战斗回放超时.");
+            return null;
+        }
+
+        return await wait.Task;
     }
 
     public static void SendCursorSync(ulong peerId)

@@ -29,6 +29,33 @@ internal sealed class GatewayServer : IAsyncDisposable
         _udp = new UdpClient(new IPEndPoint(options.ListenAddress, options.ListenPort));
     }
 
+    public void RequestStop()
+    {
+        try
+        {
+            _cts?.Cancel();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _tcp.Stop();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _udp.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
     public int TcpSessionCount => _tcpSessions.Count;
     public int UdpSessionCount => _udpSessions.Count;
 
@@ -47,8 +74,22 @@ internal sealed class GatewayServer : IAsyncDisposable
         }
         finally
         {
-            _tcp.Stop();
-            _udp.Dispose();
+            try
+            {
+                _tcp.Stop();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _udp.Dispose();
+            }
+            catch
+            {
+            }
+
             await DropAllAsync().ConfigureAwait(false);
             await BestEffortAsync(tcpTask).ConfigureAwait(false);
             await BestEffortAsync(udpTask).ConfigureAwait(false);
@@ -133,9 +174,10 @@ internal sealed class GatewayServer : IAsyncDisposable
                     continue;
                 }
 
+                IPEndPoint clientEndPoint = NormalizeEndPoint(received.RemoteEndPoint);
                 UdpSession session = _udpSessions.GetOrAdd(
-                    received.RemoteEndPoint.ToString(),
-                    _ => new UdpSession(received.RemoteEndPoint, _options, _engine, SendToClientAsync));
+                    clientEndPoint.ToString(),
+                    _ => new UdpSession(clientEndPoint, _options, _engine, SendToClientAsync));
                 _ = session.ForwardToServerAsync(received.Buffer, cancellationToken);
             }
             catch (OperationCanceledException)
@@ -171,6 +213,36 @@ internal sealed class GatewayServer : IAsyncDisposable
         {
             _udpSendLock.Release();
         }
+    }
+
+    private static IPEndPoint NormalizeEndPoint(IPEndPoint endPoint) =>
+        endPoint.Address.IsIPv4MappedToIPv6
+            ? new IPEndPoint(endPoint.Address.MapToIPv4(), endPoint.Port)
+            : endPoint;
+
+    private static IPEndPoint ResolveUpstream(GatewayOptions options)
+    {
+        if (IPAddress.TryParse(options.UpstreamHost, out IPAddress? parsed))
+        {
+            IPAddress address = parsed.IsIPv4MappedToIPv6 ? parsed.MapToIPv4() : parsed;
+            return new IPEndPoint(address, options.UpstreamPort);
+        }
+
+        IPAddress[] addresses = Dns.GetHostAddresses(options.UpstreamHost);
+        IPAddress? ipv4 = addresses.FirstOrDefault(item => item.AddressFamily == AddressFamily.InterNetwork);
+        if (ipv4 != null)
+        {
+            return new IPEndPoint(ipv4, options.UpstreamPort);
+        }
+
+        IPAddress? ipv6 = addresses.FirstOrDefault(item => item.AddressFamily == AddressFamily.InterNetworkV6);
+        if (ipv6 != null)
+        {
+            IPAddress address = ipv6.IsIPv4MappedToIPv6 ? ipv6.MapToIPv4() : ipv6;
+            return new IPEndPoint(address, options.UpstreamPort);
+        }
+
+        throw new SocketException((int)SocketError.HostNotFound);
     }
 
     private static async Task BestEffortAsync(Task task)
@@ -272,7 +344,17 @@ internal sealed class GatewayServer : IAsyncDisposable
             _options = options;
             _engine = engine;
             _sendToClient = sendToClient;
-            _upstream = new UdpClient(_client.AddressFamily);
+            IPEndPoint upstream = ResolveUpstream(options);
+            IPAddress bindAddress = upstream.AddressFamily == AddressFamily.InterNetworkV6
+                ? IPAddress.IPv6Any
+                : IPAddress.Any;
+            _upstream = new UdpClient(new IPEndPoint(bindAddress, 0));
+            if (bindAddress.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                _upstream.Client.DualMode = true;
+            }
+
+            _upstream.Connect(upstream);
             _ = ReceiveFromServerAsync(_cts.Token);
         }
 
@@ -290,8 +372,7 @@ internal sealed class GatewayServer : IAsyncDisposable
             }
 
             await _engine.WaitRateAsync(payload.Length, cancellationToken).ConfigureAwait(false);
-            await _upstream.SendAsync(payload, _options.UpstreamHost, _options.UpstreamPort, cancellationToken)
-                .ConfigureAwait(false);
+            await _upstream.SendAsync(payload, cancellationToken).ConfigureAwait(false);
         }
 
         public void Dispose()
@@ -336,6 +417,15 @@ internal sealed class GatewayServer : IAsyncDisposable
                     {
                         break;
                     }
+                }
+                catch (Exception error)
+                {
+                    if (cancellationToken.IsCancellationRequested || _disposed)
+                    {
+                        break;
+                    }
+
+                    Console.WriteLine($"UDP 上游接收失败: {error.Message}");
                 }
             }
         }

@@ -1,4 +1,5 @@
 using Godot;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Runs;
 
@@ -37,6 +38,42 @@ internal static class NetUpdatePump
         catch
         {
         }
+    }
+
+    public static async Task<T> PumpUntilAsync<T>(INetGameService service, Func<Task<T>> action)
+    {
+        Task<T> task = action();
+        SceneTree? tree = Engine.GetMainLoop() as SceneTree;
+        while (!task.IsCompleted)
+        {
+            try
+            {
+                service.Update();
+            }
+            catch (Exception error)
+            {
+                RelayLog.Warn($"重连期间网络更新失败: {error.Message}");
+            }
+
+            if (tree != null)
+            {
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+            }
+            else
+            {
+                await Task.Delay(16);
+            }
+        }
+
+        try
+        {
+            service.Update();
+        }
+        catch
+        {
+        }
+
+        return await task;
     }
 
     private static void Pump()

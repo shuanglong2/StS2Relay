@@ -48,4 +48,13 @@
              Properties="Configuration=$(Configuration);RuntimeIdentifier=win-x64;SelfContained=true;PublishSingleFile=true;IncludeNativeLibrariesForSelfExtract=true;EnableCompressionInSingleFile=true;PublishDir=$(PublishRoot)server\windows-x64\;StageLocalPublish=false" />
     <Message Text="Windows 服务端已发布到 $(PublishRoot)server\windows-x64\" Importance="high" />
   </Target>
+
+  <Target Name="PublishWindowsGateway"
+          AfterTargets="Build"
+          Condition="'$(MSBuildProjectName)' == 'StS2Relay.Gateway' and '$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(StageLocalPublish)' == 'true' and $([MSBuild]::IsOSPlatform('Windows')) and '$(RuntimeIdentifier)' == ''">
+    <MSBuild Projects="$(MSBuildProjectFullPath)"
+             Targets="Publish"
+             Properties="Configuration=$(Configuration);RuntimeIdentifier=win-x64;SelfContained=true;PublishSingleFile=true;IncludeNativeLibrariesForSelfExtract=true;EnableCompressionInSingleFile=true;PublishDir=$(PublishRoot)gateway\windows-x64\;StageLocalPublish=false" />
+    <Message Text="Windows 网关已发布到 $(PublishRoot)gateway\windows-x64\" Importance="high" />
+  </Target>
 </Project>

@@ -4,12 +4,14 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Audio.Debug;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
+using MegaCrit.Sts2.Core.Multiplayer.Messages.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Lobby;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
 using MegaCrit.Sts2.Core.Nodes;
@@ -135,6 +137,7 @@ internal static class CombatReplayRebuild
             }
 
             await RunManager.Instance.ActionExecutor.FinishedExecutingActions();
+            await WaitForReplayCombatSettleAsync(sceneTree);
             if (response.combatState != null && !VanillaCombatReconciler.MatchesCurrentState(response.combatState))
             {
                 VanillaCombatReconciler.ApplySnapshot(response.combatState);
@@ -210,6 +213,31 @@ internal static class CombatReplayRebuild
         return AccessTools.Field(writer.GetType(), "_replay")?.GetValue(writer) as CombatReplay;
     }
 
+    private static async Task WaitForReplayCombatSettleAsync(SceneTree sceneTree)
+    {
+        for (int i = 0; i < 600; i++)
+        {
+            if (!CombatManager.Instance.IsInProgress)
+            {
+                return;
+            }
+
+            bool endingTurn = CombatManager.Instance.EndingPlayerTurnPhaseOne ||
+                              CombatManager.Instance.EndingPlayerTurnPhaseTwo;
+            bool enemyTurn = CombatManager.Instance.DebugOnlyGetState()?.CurrentSide == CombatSide.Enemy;
+            bool playPhase = RunManager.Instance.ActionQueueSynchronizer.CombatState ==
+                             ActionSynchronizerCombatState.PlayPhase;
+            if (!endingTurn && !enemyTurn && playPhase && !RunManager.Instance.ActionExecutor.IsRunning)
+            {
+                return;
+            }
+
+            await sceneTree.ToSignal(sceneTree, SceneTree.SignalName.ProcessFrame);
+        }
+
+        RelayLog.Warn("战斗回放结束后等待出牌阶段超时.");
+    }
+
     private static async Task PlayEventAsync(SceneTree sceneTree, RunState runState, CombatReplayEvent replayEvent)
     {
         switch (replayEvent.eventType)
@@ -270,6 +298,75 @@ internal static class CombatReplayRebuild
                 break;
             }
         }
+    }
+
+    [HarmonyPatch(typeof(ActionQueueSynchronizer), nameof(ActionQueueSynchronizer.RequestEnqueue))]
+    private static class ReplayRequestEnqueuePatch
+    {
+        private static bool Prefix() => !IsReplaying;
+    }
+
+    [HarmonyPatch(typeof(ActionQueueSynchronizer), nameof(ActionQueueSynchronizer.RequestEnqueueHookAction))]
+    private static class ReplayRequestHookPatch
+    {
+        private static bool Prefix() => !IsReplaying;
+    }
+
+    [HarmonyPatch(typeof(ActionQueueSynchronizer), nameof(ActionQueueSynchronizer.RequestResumeActionAfterPlayerChoice))]
+    private static class ReplayRequestResumePatch
+    {
+        private static bool Prefix() => !IsReplaying;
+    }
+
+    [HarmonyPatch(typeof(ActionQueueSynchronizer), "HandleRequestEnqueueActionMessage")]
+    private static class HostIgnorePlayPhaseReadyPatch
+    {
+        private static bool Prefix(RequestEnqueueActionMessage message, ulong senderId)
+        {
+            if (message.action is not NetReadyToBeginEnemyTurnAction ||
+                !CombatManager.Instance.IsInProgress)
+            {
+                return true;
+            }
+
+            if (RunManager.Instance.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.PlayPhase)
+            {
+                RelayLog.Warn($"忽略出牌阶段收到的敌方回合就绪信号: {senderId}.");
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(CardSelectCmd), "ShouldSelectLocalCard")]
+    private static class ReplayCardSelectPatch
+    {
+        private static void Postfix(ref bool __result)
+        {
+            if (IsReplaying)
+            {
+                __result = false;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(RelicSelectCmd), "ShouldSelectLocalRelic")]
+    private static class ReplayRelicSelectPatch
+    {
+        private static void Postfix(ref bool __result)
+        {
+            if (IsReplaying)
+            {
+                __result = false;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(RunManager), nameof(RunManager.WriteReplay))]
+    private static class ReplayWriteSuppressPatch
+    {
+        private static bool Prefix() => !IsReplaying;
     }
 
     [HarmonyPatch(typeof(ChecksumTracker), nameof(ChecksumTracker.GenerateChecksum), typeof(string), typeof(GameAction))]

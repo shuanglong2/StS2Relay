@@ -236,10 +236,7 @@ internal static class RelayApi
             using CancellationTokenSource timeout =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(4));
-            IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, timeout.Token);
-            AddressFamily family = addresses.FirstOrDefault()?.AddressFamily ?? AddressFamily.InterNetwork;
-            using UdpClient udp = new(family);
-            udp.Connect(host, port);
+            using UdpClient udp = ConnectUdp(host, port);
             byte[] nonce = new byte[8];
             System.Security.Cryptography.RandomNumberGenerator.Fill(nonce);
             byte[] probe = RelayWire.Probe(RelayPacketType.ClientProbe, nonce);
@@ -354,6 +351,58 @@ internal static class RelayApi
             return current.Message;
         }
         return $"{current.GetType().Name}: {current.Message}";
+    }
+
+    private static IPAddress NormalizeAddress(IPAddress address) =>
+        address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+
+    public static UdpClient ConnectUdp(string host, int port, EndPoint? tcpRemote = null)
+    {
+        IPAddress address = ResolveUdpAddress(host, tcpRemote);
+        UdpClient udp = new(address.AddressFamily);
+        try
+        {
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                udp.Client.DualMode = true;
+            }
+
+            udp.Connect(new IPEndPoint(address, port));
+            return udp;
+        }
+        catch
+        {
+            udp.Dispose();
+            throw;
+        }
+    }
+
+    public static IPAddress ResolveUdpAddress(string host, EndPoint? tcpRemote = null)
+    {
+        if (tcpRemote is IPEndPoint remote)
+        {
+            return NormalizeAddress(remote.Address);
+        }
+
+        if (IPAddress.TryParse(host, out IPAddress? parsed))
+        {
+            return NormalizeAddress(parsed);
+        }
+
+        IPAddress[] addresses = Dns.GetHostAddresses(host);
+        IPAddress? ipv4 = addresses.FirstOrDefault(item => item.AddressFamily == AddressFamily.InterNetwork);
+        if (ipv4 != null)
+        {
+            return ipv4;
+        }
+
+        IPAddress? ipv6 = addresses.FirstOrDefault(item => item.AddressFamily == AddressFamily.InterNetworkV6);
+        if (ipv6 != null)
+        {
+            return NormalizeAddress(ipv6);
+        }
+
+        throw new SocketException((int)SocketError.HostNotFound);
     }
 
     public static async Task<TcpClient> ConnectTcpAsync(
