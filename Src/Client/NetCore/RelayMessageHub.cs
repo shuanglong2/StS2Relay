@@ -248,8 +248,9 @@ internal static class RelayMessageHub
         }
     }
 
-    private static void OnHealSnapshot(ZRelayHealSnapshotMessage message, ulong _)
+    private static void OnHealSnapshot(ZRelayHealSnapshotMessage message, ulong senderId)
     {
+        _ = senderId;
         uint checksumId = message.ChecksumId;
         NetFullCombatState snapshot = message.Snapshot;
         Callable.From(() =>

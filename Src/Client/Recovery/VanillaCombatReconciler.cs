@@ -431,7 +431,11 @@ internal static class VanillaCombatReconciler
 
                     foreach (CardModel card in handPile.Cards)
                     {
-                        hand.Add(NCard.Create(card));
+                        NCard? cardNode = NCard.Create(card);
+                        if (cardNode != null)
+                        {
+                            hand.Add(cardNode);
+                        }
                     }
                 }
             }

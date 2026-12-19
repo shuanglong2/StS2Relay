@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -79,7 +80,7 @@ internal static class RelayRoomCatalog
             return room.Joinable || room.Reconnectable;
         }
 
-        ulong localNetId = RelayConfig.ClientNetId;
+        ulong localNetId = RelayConfig.GetOrCreateClientNetId();
         bool hasOwnSeat = localNetId != 0 && room.Players.Any(player => player.NetId == localNetId);
         return room.Joinable && (room.Players.Count < room.MaxPlayers || hasOwnSeat);
     }

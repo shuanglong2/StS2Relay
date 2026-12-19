@@ -137,7 +137,7 @@ internal static class CombatSeatRetainer
             return;
         }
 
-        string name = Names.TryGetValue(Retained.First(), out string known)
+        string name = Names.TryGetValue(Retained.First(), out string? known) && known != null
             ? known
             : Retained.First().ToString();
         TimeSpan waited = DateTime.UtcNow - _waitStartedUtc;
