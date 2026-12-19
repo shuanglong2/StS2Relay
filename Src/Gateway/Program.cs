@@ -39,6 +39,7 @@ internal static class Program
         Console.WriteLine($"当前规则: {engine.Snapshot()}");
         PrintHelp();
 
+        int exitCode = 0;
         try
         {
             while (!cancellation.IsCancellationRequested)
@@ -69,12 +70,12 @@ internal static class Program
             catch (SocketException error)
             {
                 Console.Error.WriteLine($"网关监听失败: {error.Message}");
-                return 1;
+                exitCode = 1;
             }
         }
 
         Console.WriteLine("网关已停止.");
-        return 0;
+        return exitCode;
     }
 
     private static bool HandleCommand(
