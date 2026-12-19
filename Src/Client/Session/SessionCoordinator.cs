@@ -44,6 +44,7 @@ internal static class SessionCoordinator
     private static bool _treeWasPaused;
     private static bool _ownsCombatPause;
     private static bool _ownsTreePause;
+    private static bool _blockedGameUnpause;
 
     public static HoldKind Current
     {
@@ -136,7 +137,13 @@ internal static class SessionCoordinator
     {
         private static bool Prefix()
         {
-            return !ShouldBlockUnpause();
+            if (ShouldBlockUnpause())
+            {
+                _blockedGameUnpause = true;
+                return false;
+            }
+
+            return true;
         }
     }
 
@@ -154,17 +161,31 @@ internal static class SessionCoordinator
 
     private static void ApplyHold()
     {
+        HoldKind current = Current;
         try
         {
-            if (CombatManager.Instance.IsInProgress && !CombatManager.Instance.IsPaused)
+            if (current is HoldKind.DesyncHealingHold or HoldKind.CombatReconnectHold)
             {
-                _combatWasPaused = false;
-                _ownsCombatPause = true;
-                CombatManager.Instance.Pause();
+                if (CombatManager.Instance.IsInProgress && !CombatManager.Instance.IsPaused)
+                {
+                    _combatWasPaused = false;
+                    _ownsCombatPause = true;
+                    CombatManager.Instance.Pause();
+                }
+                else if (!_ownsCombatPause)
+                {
+                    _combatWasPaused = CombatManager.Instance.IsPaused;
+                }
             }
-            else if (!_ownsCombatPause)
+            else if ((_ownsCombatPause && !_combatWasPaused) || _blockedGameUnpause)
             {
-                _combatWasPaused = CombatManager.Instance.IsPaused;
+                _blockedGameUnpause = false;
+                _ownsCombatPause = false;
+                _combatWasPaused = false;
+                if (CombatManager.Instance.IsPaused)
+                {
+                    CombatManager.Instance.Unpause();
+                }
             }
         }
         catch
@@ -175,7 +196,7 @@ internal static class SessionCoordinator
         {
             NGame? game = NGame.Instance;
             if (game?.GetTree() is { } tree &&
-                Current is HoldKind.DesyncHealingHold or HoldKind.CombatReconnectHold)
+                current is HoldKind.TransportPaused or HoldKind.DesyncHealingHold or HoldKind.CombatReconnectHold)
             {
                 if (!_ownsTreePause)
                 {
@@ -200,8 +221,9 @@ internal static class SessionCoordinator
     {
         try
         {
-            if (_ownsCombatPause && !_combatWasPaused && CombatManager.Instance.IsPaused)
+            if (((_ownsCombatPause && !_combatWasPaused) || _blockedGameUnpause) && CombatManager.Instance.IsPaused)
             {
+                _blockedGameUnpause = false;
                 CombatManager.Instance.Unpause();
             }
         }
@@ -225,5 +247,6 @@ internal static class SessionCoordinator
         _ownsTreePause = false;
         _combatWasPaused = false;
         _treeWasPaused = false;
+        _blockedGameUnpause = false;
     }
 }

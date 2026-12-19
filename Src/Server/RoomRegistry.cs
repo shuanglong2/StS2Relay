@@ -48,6 +48,7 @@ internal sealed class Room
     public DateTime HostLastSeen { get; set; } = DateTime.UtcNow;
     public bool Started { get; set; }
     public bool Paused { get; set; }
+    public bool PauseBroadcasted { get; set; }
     public DateTime? PauseStartedAt { get; set; }
     public DateTime LastPauseBroadcast { get; set; }
     public Dictionary<ulong, PeerSession> Clients { get; } = new();
@@ -95,6 +96,15 @@ internal sealed class RoomRegistry
 
         peer.UdpEndpoint = endpoint;
         _peersByEndpoint[endpoint] = peer;
+    }
+
+    public void UnbindEndpoint(PeerSession peer)
+    {
+        if (peer.UdpEndpoint != null)
+        {
+            _peersByEndpoint.Remove(peer.UdpEndpoint);
+            peer.UdpEndpoint = null;
+        }
     }
 
     public bool TryGetById(string roomId, out Room? room) => _byId.TryGetValue(roomId, out room);

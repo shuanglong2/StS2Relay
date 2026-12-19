@@ -1,5 +1,6 @@
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
@@ -7,6 +8,8 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Checksums;
+using MegaCrit.Sts2.Core.Nodes.Cards;
+using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Runs;
 
@@ -14,8 +17,41 @@ namespace StS2Relay.Client;
 
 internal static class VanillaCombatReconciler
 {
+    private static HoldLease? _hostHealLease;
+    private static DateTime _hostHealDeadlineUtc;
+
+    public static bool MatchesCurrentState(NetFullCombatState snapshot)
+    {
+        try
+        {
+            CombatState? combat = CombatManager.Instance.DebugOnlyGetState();
+            RunState? run = RunManager.Instance.State;
+            if (combat == null || run == null || !CombatManager.Instance.IsInProgress)
+            {
+                return false;
+            }
+
+            NetFullCombatState current = NetFullCombatState.FromRun(run, null);
+            current.lastExecutedActionId = snapshot.lastExecutedActionId;
+            current.lastExecutedHookId = snapshot.lastExecutedHookId;
+            uint currentHash = RunManager.Instance.ChecksumTracker.GenerateChecksum(current);
+            uint hostHash = RunManager.Instance.ChecksumTracker.GenerateChecksum(snapshot);
+            return currentHash == hostHash;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static bool ApplySnapshot(NetFullCombatState snapshot)
     {
+        if (MatchesCurrentState(snapshot))
+        {
+            ReconnectOverlay.Hide();
+            return true;
+        }
+
         HoldLease lease = SessionCoordinator.Acquire(HoldKind.DesyncHealingHold);
         ReconnectOverlay.Show("正在原位修复战斗状态...");
         List<Action> restore = new();
@@ -28,14 +64,16 @@ internal static class VanillaCombatReconciler
                 return false;
             }
 
+            HashSet<Creature> matchedCreatures = new();
             foreach (NetFullCombatState.CreatureState creatureState in snapshot.Creatures)
             {
-                Creature? creature = FindCreature(combat, run, creatureState);
+                Creature? creature = FindCreature(combat, run, creatureState, matchedCreatures);
                 if (creature == null)
                 {
                     continue;
                 }
 
+                matchedCreatures.Add(creature);
                 int oldHp = creature.CurrentHp;
                 int oldMax = creature.MaxHp;
                 int oldBlock = creature.Block;
@@ -82,8 +120,39 @@ internal static class VanillaCombatReconciler
                 player.RelicGrabBag.LoadFromSerializable(playerState.relicGrabBag);
             }
 
+            List<uint> oldChoiceIds = RunManager.Instance.PlayerChoiceSynchronizer.ChoiceIds.ToList();
+            List<int> oldRewardIds = RunManager.Instance.RewardsSetSynchronizer.GetNextRewardIds().ToList();
+            restore.Add(() =>
+            {
+                RunManager.Instance.PlayerChoiceSynchronizer.FastForwardChoiceIds(oldChoiceIds);
+                RunManager.Instance.RewardsSetSynchronizer.FastForwardRewardIds(oldRewardIds);
+            });
+            if (snapshot.nextChoiceIds.Count > 0)
+            {
+                RunManager.Instance.PlayerChoiceSynchronizer.FastForwardChoiceIds(snapshot.nextChoiceIds);
+            }
+
+            if (snapshot.nextRewardIds.Count > 0)
+            {
+                RunManager.Instance.RewardsSetSynchronizer.FastForwardRewardIds(snapshot.nextRewardIds);
+            }
+
             run.Rng.LoadFromSerializable(snapshot.Rng);
+            if (snapshot.lastExecutedActionId.HasValue &&
+                RunManager.Instance.ActionQueueSet.NextActionId <= snapshot.lastExecutedActionId.Value)
+            {
+                RunManager.Instance.ActionQueueSet.FastForwardNextActionId(snapshot.lastExecutedActionId.Value + 1);
+            }
+
+            if (snapshot.lastExecutedHookId.HasValue &&
+                RunManager.Instance.ActionQueueSynchronizer.NextHookId <= snapshot.lastExecutedHookId.Value)
+            {
+                RunManager.Instance.ActionQueueSynchronizer.FastForwardHookId(snapshot.lastExecutedHookId.Value + 1);
+            }
+
             NetFullCombatState projected = NetFullCombatState.FromRun(run, null);
+            projected.lastExecutedActionId = snapshot.lastExecutedActionId;
+            projected.lastExecutedHookId = snapshot.lastExecutedHookId;
             uint projectedHash = RunManager.Instance.ChecksumTracker.GenerateChecksum(projected);
             uint hostHash = RunManager.Instance.ChecksumTracker.GenerateChecksum(snapshot);
             if (projectedHash != hostHash)
@@ -93,7 +162,7 @@ internal static class VanillaCombatReconciler
                 return false;
             }
 
-            RefreshUi();
+            RefreshUi(run);
             ReconnectOverlay.Hide();
             return true;
         }
@@ -106,6 +175,24 @@ internal static class VanillaCombatReconciler
         finally
         {
             lease.Dispose();
+        }
+    }
+
+    public static void ReleaseHostHealHold()
+    {
+        _hostHealLease?.Dispose();
+        _hostHealLease = null;
+        _hostHealDeadlineUtc = default;
+    }
+
+    public static void TickHostHealTimeout()
+    {
+        if (_hostHealLease != null &&
+            _hostHealDeadlineUtc != default &&
+            DateTime.UtcNow >= _hostHealDeadlineUtc)
+        {
+            ReleaseHostHealHold();
+            ReconnectOverlay.Hide();
         }
     }
 
@@ -132,7 +219,8 @@ internal static class VanillaCombatReconciler
                 }
 
                 RelayLog.Warn($"校验和分歧, 开始原位自愈. 本地 {local.checksum}, 远端 {remoteChecksum.checksum}.");
-                SessionCoordinator.Acquire(HoldKind.DesyncHealingHold);
+                _hostHealLease ??= SessionCoordinator.Acquire(HoldKind.DesyncHealingHold);
+                _hostHealDeadlineUtc = DateTime.UtcNow.AddSeconds(10);
                 ReconnectOverlay.Show("检测到状态分歧, 正在原位修复...");
                 RelayMessageHub.SendHealSnapshot(remoteId, local.id, snapshot);
                 return false;
@@ -157,7 +245,7 @@ internal static class VanillaCombatReconciler
 
             try
             {
-                if (RunManager.Instance.NetService.Type == MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Host)
+                if (RunManager.Instance.NetService.Type == NetGameType.Host)
                 {
                     RelayLog.Info("已拦截原版分歧踢人, 等待原位修复确认.");
                     return false;
@@ -166,7 +254,14 @@ internal static class VanillaCombatReconciler
                 bool ok = ApplySnapshot(message.senderCombatState);
                 if (!ok)
                 {
-                    RelayLog.Warn("客机无法按房主快照原位修复.");
+                    RelayLog.Warn("客机无法按房主快照原位修复, 将尝试战斗回放重建.");
+                    INetGameService? service = RunManager.Instance.NetService;
+                    if (service != null)
+                    {
+                        _ = CombatReplayRebuild.TryRebuildFromLiveCombatAsync(service, message.senderCombatState);
+                        return false;
+                    }
+
                     return true;
                 }
 
@@ -198,14 +293,21 @@ internal static class VanillaCombatReconciler
         return false;
     }
 
-    private static Creature? FindCreature(CombatState combat, RunState run, NetFullCombatState.CreatureState state)
+    private static Creature? FindCreature(
+        CombatState combat,
+        RunState run,
+        NetFullCombatState.CreatureState state,
+        HashSet<Creature> matchedCreatures)
     {
         if (state.playerId.HasValue)
         {
             return run.Players.FirstOrDefault(player => player.NetId == state.playerId.Value)?.Creature;
         }
 
-        return combat.Enemies.FirstOrDefault(enemy => enemy.Monster?.Id == state.monsterId);
+        return combat.Creatures.FirstOrDefault(creature =>
+            !creature.IsPlayer &&
+            !matchedCreatures.Contains(creature) &&
+            creature.Monster?.Id == state.monsterId);
     }
 
     private static void RestoreBlock(Creature creature, int block)
@@ -225,38 +327,42 @@ internal static class VanillaCombatReconciler
         NetFullCombatState.CreatureState state,
         List<Action> restore)
     {
-        Dictionary<string, int> wanted = state.powers.ToDictionary(power => power.id.Entry, power => power.amount);
-        foreach (PowerModel power in creature.Powers.ToList())
+        List<PowerModel> original = creature.Powers.ToList();
+        List<(PowerModel Power, int Amount)> snapshotPowers = original
+            .Select(power => (power, power.Amount))
+            .ToList();
+        restore.Add(() =>
         {
-            if (!wanted.ContainsKey(power.Id.Entry))
+            foreach (PowerModel current in creature.Powers.ToList())
             {
-                int amount = power.Amount;
-                restore.Add(() => creature.ApplyPowerInternal(power.ToMutable(amount)));
-                creature.RemovePowerInternal(power);
+                creature.RemovePowerInternal(current);
+            }
+
+            foreach ((PowerModel power, int amount) in snapshotPowers)
+            {
+                creature.ApplyPowerInternal(power.ToMutable(amount));
+            }
+        });
+
+        List<PowerModel> unmatched = original.ToList();
+        foreach (NetFullCombatState.PowerState wanted in state.powers)
+        {
+            PowerModel? match = unmatched.FirstOrDefault(power => power.Id == wanted.id);
+            if (match != null)
+            {
+                unmatched.Remove(match);
+                match.SetAmount(wanted.amount);
+            }
+            else
+            {
+                PowerModel mutable = ModelDb.GetById<PowerModel>(wanted.id).ToMutable(wanted.amount);
+                creature.ApplyPowerInternal(mutable);
             }
         }
 
-        foreach (NetFullCombatState.PowerState powerState in state.powers)
+        foreach (PowerModel extra in unmatched)
         {
-            PowerModel? existing = creature.GetPower(powerState.id);
-            if (existing != null)
-            {
-                int old = existing.Amount;
-                restore.Add(() => existing.SetAmount(old));
-                existing.SetAmount(powerState.amount);
-                continue;
-            }
-
-            PowerModel mutable = ModelDb.GetById<PowerModel>(powerState.id).ToMutable(powerState.amount);
-            creature.ApplyPowerInternal(mutable);
-            restore.Add(() =>
-            {
-                PowerModel? added = creature.GetPower(powerState.id);
-                if (added != null)
-                {
-                    creature.RemovePowerInternal(added);
-                }
-            });
+            creature.RemovePowerInternal(extra);
         }
     }
 
@@ -306,14 +412,47 @@ internal static class VanillaCombatReconciler
         }
     }
 
-    private static void RefreshUi()
+    private static void RefreshUi(RunState run)
     {
         try
         {
-            NPlayerHand.Instance?.CancelAllCardPlay();
+            NPlayerHand? hand = NPlayerHand.Instance;
+            if (hand != null)
+            {
+                hand.CancelAllCardPlay();
+                Player? local = LocalContext.GetMe(run);
+                CardPile? handPile = local != null ? CardPile.Get(PileType.Hand, local) : null;
+                if (handPile != null)
+                {
+                    foreach (NCardHolder holder in hand.CardHolderContainer.GetChildren().OfType<NCardHolder>().ToList())
+                    {
+                        hand.RemoveCardHolder(holder);
+                    }
+
+                    foreach (CardModel card in handPile.Cards)
+                    {
+                        hand.Add(NCard.Create(card));
+                    }
+                }
+            }
+
+            foreach (Player player in run.Players)
+            {
+                if (player.PlayerCombatState == null)
+                {
+                    continue;
+                }
+
+                player.PlayerCombatState.Hand.InvokeContentsChanged();
+                player.PlayerCombatState.DrawPile.InvokeContentsChanged();
+                player.PlayerCombatState.DiscardPile.InvokeContentsChanged();
+                player.PlayerCombatState.ExhaustPile.InvokeContentsChanged();
+                player.PlayerCombatState.PlayPile.InvokeContentsChanged();
+            }
         }
-        catch
+        catch (Exception error)
         {
+            RelayLog.Warn($"刷新战斗界面失败: {error.Message}");
         }
     }
 

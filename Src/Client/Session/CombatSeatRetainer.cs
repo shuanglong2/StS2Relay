@@ -13,6 +13,7 @@ internal static class CombatSeatRetainer
 {
     private static readonly HashSet<ulong> Retained = new();
     private static readonly Dictionary<ulong, string> Names = new();
+    private static readonly Dictionary<ulong, DateTime> RejoinReleaseUtc = new();
     private static HoldLease? _lease;
     private static DateTime _waitStartedUtc;
     private static int _lastShownSecond = -1;
@@ -25,6 +26,7 @@ internal static class CombatSeatRetainer
     public static void Retain(ulong netId, string name)
     {
         Retained.Add(netId);
+        RejoinReleaseUtc.Remove(netId);
         Names[netId] = name;
         _lease ??= SessionCoordinator.Acquire(HoldKind.CombatReconnectHold);
         _waitStartedUtc = _waitStartedUtc == default ? DateTime.UtcNow : _waitStartedUtc;
@@ -34,14 +36,45 @@ internal static class CombatSeatRetainer
         EndTurnRecovery.FillReadySignals();
     }
 
+    public static void MarkRejoining(ulong netId)
+    {
+        if (!Retained.Contains(netId))
+        {
+            return;
+        }
+
+        if (!InCombat())
+        {
+            Release(netId);
+            return;
+        }
+
+        RejoinReleaseUtc[netId] = DateTime.UtcNow.AddSeconds(15);
+    }
+
     public static void Tick()
     {
+        VanillaCombatReconciler.TickHostHealTimeout();
         if (Retained.Count == 0)
         {
             return;
         }
 
-        if ((DateTime.UtcNow - _waitStartedUtc).TotalSeconds >= RelayConstants.FreezeWaitSeconds)
+        DateTime now = DateTime.UtcNow;
+        foreach ((ulong netId, DateTime releaseAt) in RejoinReleaseUtc.ToArray())
+        {
+            if (now >= releaseAt)
+            {
+                Release(netId);
+            }
+        }
+
+        if (Retained.Count == 0)
+        {
+            return;
+        }
+
+        if ((now - _waitStartedUtc).TotalSeconds >= RelayConstants.FreezeWaitSeconds)
         {
             foreach (ulong netId in Retained.ToArray())
             {
@@ -57,6 +90,7 @@ internal static class CombatSeatRetainer
     public static void Release(ulong netId)
     {
         Retained.Remove(netId);
+        RejoinReleaseUtc.Remove(netId);
         Names.Remove(netId);
         RelayMessageHub.BroadcastSeat(netId, false, string.Empty);
         if (Retained.Count == 0)
@@ -178,6 +212,41 @@ internal static class CombatSeatRetainer
             }
 
             return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(RunLobby), "HandleClientRejoinRequestMessage")]
+    private static class HostRejoinRequestPatch
+    {
+        private static void Prefix(RunLobby __instance, ulong senderId)
+        {
+            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled)
+            {
+                return;
+            }
+
+            try
+            {
+                if (RunManager.Instance.State?.GetPlayer(senderId) != null)
+                {
+                    __instance.Players.RemoveAll(player => player.id == senderId);
+                }
+            }
+            catch (Exception error)
+            {
+                RelayLog.Warn($"清理重连席位重复项失败: {error.Message}");
+            }
+        }
+
+        private static void Postfix(ulong senderId)
+        {
+            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled)
+            {
+                return;
+            }
+
+            RelayMessageHub.SendCursorSync(senderId);
+            MarkRejoining(senderId);
         }
     }
 

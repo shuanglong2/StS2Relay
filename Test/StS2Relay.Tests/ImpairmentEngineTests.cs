@@ -36,4 +36,18 @@ public sealed class ImpairmentEngineTests
         ImpairmentEngine engine = new(new ImpairmentSettings { DelayMilliseconds = 120, JitterMilliseconds = 0 });
         Assert.Equal(TimeSpan.FromMilliseconds(120), engine.NextDelay(allowReorder: false));
     }
+
+    [Fact]
+    public void TcpLossAddsRetransmissionDelayWithoutDisconnecting()
+    {
+        ImpairmentEngine engine = new(new ImpairmentSettings
+        {
+            LossPercent = 100,
+            DelayMilliseconds = 50,
+            JitterMilliseconds = 0
+        });
+        TimeSpan tcpDelay = engine.NextTcpDelay();
+        Assert.False(engine.IsDisconnected);
+        Assert.True(tcpDelay >= TimeSpan.FromMilliseconds(300));
+    }
 }

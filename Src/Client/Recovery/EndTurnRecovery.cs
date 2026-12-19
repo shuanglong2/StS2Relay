@@ -38,7 +38,7 @@ internal static class EndTurnRecovery
                 return;
             }
 
-            foreach (ulong netId in RunManager.Instance.RunLobby?.Players.Select(player => player.id) ?? Array.Empty<ulong>())
+            foreach (ulong netId in (RunManager.Instance.RunLobby?.Players.Select(player => player.id) ?? Array.Empty<ulong>()).Distinct())
             {
                 if (!CombatSeatRetainer.ShouldRetain(netId))
                 {
@@ -60,7 +60,7 @@ internal static class EndTurnRecovery
 
     private static void Watch(Player player, int turnNumber)
     {
-        if (!LocalContext.IsMe(player))
+        if (CombatReplayRebuild.IsReplaying || !LocalContext.IsMe(player))
         {
             return;
         }

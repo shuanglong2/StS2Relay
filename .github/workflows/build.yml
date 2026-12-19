@@ -85,6 +85,11 @@ jobs:
             -p:EnableCompressionInSingleFile=true \
             -o artifacts/gateway/linux-x64
 
+      - name: Smoke test relay server
+        run: |
+          chmod +x artifacts/server/linux-x64/StS2Relay.Server
+          dotnet run --project Test/StS2Relay.Smoke/StS2Relay.Smoke.csproj -c Release --no-build -- artifacts/server/linux-x64/StS2Relay.Server
+
       - name: Stage client
         run: |
           set -euo pipefail

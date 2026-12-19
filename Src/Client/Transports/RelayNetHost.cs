@@ -255,6 +255,7 @@ internal sealed class RelayNetHost : NetHost
                     RelayApi.ReadInt(payload, "remainingSeconds", 0));
                 break;
             case "roster":
+            case "resume":
                 RelayNetworkPause.Reset();
                 break;
             case "client_dropped":

@@ -13,8 +13,36 @@ namespace StS2Relay.Client;
 internal static class RelayMessageHub
 {
     private static readonly HashSet<INetGameService> Registered = new();
-    private static readonly Dictionary<int, List<byte[]>> ReplayChunks = new();
+    private static readonly object ReplayLock = new();
+    private static List<byte[]?>? _replayParts;
+    private static bool[]? _replayReceived;
+    private static uint _nextReplayRequestId;
+    private static uint _activeReplayRequestId;
     private static TaskCompletionSource<CombatReplay?>? _replayWait;
+    private static ZRelayCursorSyncMessage? _latestCursorSync;
+    private static HoldLease? _clientHealLease;
+    private static INetGameService? _protectedService;
+
+    public static IDisposable ProtectService(INetGameService service)
+    {
+        _protectedService = service;
+        return new ProtectedServiceScope(service);
+    }
+
+    private sealed class ProtectedServiceScope : IDisposable
+    {
+        private readonly INetGameService _service;
+
+        public ProtectedServiceScope(INetGameService service) => _service = service;
+
+        public void Dispose()
+        {
+            if (ReferenceEquals(_protectedService, _service))
+            {
+                _protectedService = null;
+            }
+        }
+    }
 
     public static void Ensure(INetGameService? service)
     {
@@ -38,6 +66,8 @@ internal static class RelayMessageHub
         service.RegisterMessageHandler<ZRelayChoiceRequestMessage>(OnChoiceRequest);
         service.RegisterMessageHandler<ZRelayChoiceReplyMessage>(OnChoiceReply);
         service.RegisterMessageHandler<ZRelaySeatMessage>(OnSeat);
+        service.RegisterMessageHandler<ZRelayCursorSyncMessage>(OnCursorSync);
+        service.RegisterMessageHandler<ZRelayRejoinReadyMessage>(OnRejoinReady);
     }
 
     public static void SendHealSnapshot(ulong peerId, uint checksumId, NetFullCombatState snapshot)
@@ -72,20 +102,81 @@ internal static class RelayMessageHub
         });
     }
 
-    public static async Task<CombatReplay?> RequestReplayAsync(TimeSpan timeout)
+    public static Task<CombatReplay?> RequestReplayAsync(TimeSpan timeout) =>
+        RequestReplayAsync(null, timeout);
+
+    public static async Task<CombatReplay?> RequestReplayAsync(INetGameService? explicitService, TimeSpan timeout)
     {
-        INetGameService? service = CurrentService();
+        INetGameService? service = explicitService ?? CurrentService();
         if (service == null || service.Type != NetGameType.Client)
         {
             return CombatReplayRebuild.CaptureHostReplay();
         }
 
         Ensure(service);
-        _replayWait = new TaskCompletionSource<CombatReplay?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        ReplayChunks.Clear();
-        service.SendMessage(default(ZRelayReplayRequestMessage));
-        Task finished = await Task.WhenAny(_replayWait.Task, Task.Delay(timeout));
-        return finished == _replayWait.Task ? await _replayWait.Task : null;
+        TaskCompletionSource<CombatReplay?> wait = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        uint requestId;
+        lock (ReplayLock)
+        {
+            requestId = ++_nextReplayRequestId;
+            _activeReplayRequestId = requestId;
+            _replayParts = null;
+            _replayReceived = null;
+            _replayWait = wait;
+        }
+
+        service.SendMessage(new ZRelayReplayRequestMessage { RequestId = requestId });
+        Task finished = await Task.WhenAny(wait.Task, Task.Delay(timeout));
+        return finished == wait.Task ? await wait.Task : null;
+    }
+
+    public static void SendCursorSync(ulong peerId)
+    {
+        INetGameService? service = CurrentService();
+        if (service == null || service.Type != NetGameType.Host || !RunManager.Instance.IsInProgress)
+        {
+            return;
+        }
+
+        try
+        {
+            Ensure(service);
+            service.SendMessage(new ZRelayCursorSyncMessage
+            {
+                NextActionId = RunManager.Instance.ActionQueueSet.NextActionId,
+                NextHookId = RunManager.Instance.ActionQueueSynchronizer.NextHookId,
+                NextChecksumId = RunManager.Instance.ChecksumTracker.NextId,
+                ChoiceIds = RunManager.Instance.PlayerChoiceSynchronizer.ChoiceIds.ToList(),
+                NextRewardIds = RunManager.Instance.RewardsSetSynchronizer.GetNextRewardIds().ToList()
+            }, peerId);
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"发送同步游标失败: {error.Message}");
+        }
+    }
+
+    public static void ApplyCachedCursorSync()
+    {
+        ZRelayCursorSyncMessage? sync = _latestCursorSync;
+        if (sync == null || !RunManager.Instance.IsInProgress)
+        {
+            return;
+        }
+
+        ApplyCursorSync(sync.Value);
+    }
+
+    public static void SendRejoinReady(INetGameService? explicitService = null)
+    {
+        INetGameService? service = explicitService ?? CurrentService();
+        if (service == null || service.Type != NetGameType.Client)
+        {
+            return;
+        }
+
+        Ensure(service);
+        service.SendMessage(default(ZRelayRejoinReadyMessage));
     }
 
     public static void BroadcastSeat(ulong playerId, bool retain, string name)
@@ -136,8 +227,13 @@ internal static class RelayMessageHub
     [HarmonyPatch(typeof(NetClientGameService), nameof(NetClientGameService.Disconnect))]
     private static class ClientDisconnectPatch
     {
-        private static bool Prefix(NetError reason)
+        private static bool Prefix(NetClientGameService __instance, NetError reason)
         {
+            if (ReferenceEquals(__instance, _protectedService))
+            {
+                return false;
+            }
+
             if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled)
             {
                 return true;
@@ -158,31 +254,43 @@ internal static class RelayMessageHub
         NetFullCombatState snapshot = message.Snapshot;
         Callable.From(() =>
         {
-            bool ok = VanillaCombatReconciler.ApplySnapshot(snapshot);
-            SendHealAck(checksumId, ok);
-            if (ok)
+            _clientHealLease ??= SessionCoordinator.Acquire(HoldKind.DesyncHealingHold);
+            try
             {
-                SessionCoordinator.Release(HoldKind.DesyncHealingHold);
+                bool ok = VanillaCombatReconciler.ApplySnapshot(snapshot);
+                SendHealAck(checksumId, ok);
+                if (!ok)
+                {
+                    INetGameService? service = CurrentService();
+                    if (service != null)
+                    {
+                        _ = CombatReplayRebuild.TryRebuildFromLiveCombatAsync(service, snapshot);
+                    }
+                }
+            }
+            finally
+            {
+                _clientHealLease?.Dispose();
+                _clientHealLease = null;
             }
         }).CallDeferred();
     }
 
     private static void OnHealAck(ZRelayHealAckMessage message, ulong senderId)
     {
+        VanillaCombatReconciler.ReleaseHostHealHold();
         if (message.Success)
         {
-            SessionCoordinator.Release(HoldKind.DesyncHealingHold);
             ReconnectOverlay.Hide();
             RelayLog.Info($"客机 {senderId} 已完成校验和原位修复.");
             return;
         }
 
-        SessionCoordinator.Release(HoldKind.DesyncHealingHold);
         ReconnectOverlay.Hide();
         RelayLog.Warn($"客机 {senderId} 原位修复失败, 将尝试战斗回放重建.");
     }
 
-    private static void OnReplayRequest(ZRelayReplayRequestMessage _, ulong senderId)
+    private static void OnReplayRequest(ZRelayReplayRequestMessage request, ulong senderId)
     {
         CombatReplay? replay = CombatReplayRebuild.CaptureHostReplay();
         INetGameService? service = CurrentService();
@@ -191,8 +299,23 @@ internal static class RelayMessageHub
             return;
         }
 
+        CombatReplay slim = new()
+        {
+            version = replay.version,
+            gitCommit = replay.gitCommit,
+            modelIdHash = replay.modelIdHash,
+            choiceIds = replay.choiceIds.ToList(),
+            rewardIds = replay.rewardIds.ToList(),
+            nextActionId = replay.nextActionId,
+            nextChecksumId = replay.nextChecksumId,
+            nextHookId = replay.nextHookId,
+            serializableRun = replay.serializableRun,
+            checksumData = new List<ReplayChecksumData>(),
+            events = replay.events.ToList()
+        };
+
         PacketWriter writer = new();
-        writer.Write(replay);
+        writer.Write(slim);
         byte[] bytes = writer.Buffer.AsSpan(0, writer.BytePosition).ToArray();
         int chunkSize = StS2Relay.Common.RelayConstants.SnapshotChunkBytes;
         int total = Math.Max(1, (bytes.Length + chunkSize - 1) / chunkSize);
@@ -204,6 +327,7 @@ internal static class RelayMessageHub
             Buffer.BlockCopy(bytes, offset, slice, 0, length);
             service.SendMessage(new ZRelayReplayChunkMessage
             {
+                RequestId = request.RequestId,
                 Index = index,
                 Total = total,
                 Bytes = slice
@@ -213,42 +337,60 @@ internal static class RelayMessageHub
 
     private static void OnReplayChunk(ZRelayReplayChunkMessage message, ulong _)
     {
-        if (!ReplayChunks.TryGetValue(message.Total, out List<byte[]>? parts))
+        byte[]? assembled = null;
+        TaskCompletionSource<CombatReplay?>? wait;
+        lock (ReplayLock)
         {
-            parts = Enumerable.Repeat(Array.Empty<byte>(), message.Total).ToList();
-            ReplayChunks[message.Total] = parts;
-        }
+            if (message.RequestId != _activeReplayRequestId || message.Total <= 0)
+            {
+                return;
+            }
 
-        if (message.Index >= 0 && message.Index < parts.Count)
-        {
-            parts[message.Index] = message.Bytes;
-        }
+            if (_replayParts == null || _replayReceived == null || _replayParts.Count != message.Total)
+            {
+                _replayParts = new List<byte[]?>(new byte[]?[message.Total]);
+                _replayReceived = new bool[message.Total];
+            }
 
-        if (parts.Any(part => part.Length == 0) && message.Total > 1)
-        {
-            return;
+            if (message.Index >= 0 && message.Index < message.Total)
+            {
+                _replayParts[message.Index] = message.Bytes;
+                _replayReceived[message.Index] = true;
+            }
+
+            if (_replayReceived.Any(flag => !flag))
+            {
+                return;
+            }
+
+            int totalLength = _replayParts.Sum(part => part?.Length ?? 0);
+            assembled = new byte[totalLength];
+            int offset = 0;
+            foreach (byte[]? part in _replayParts)
+            {
+                if (part is { Length: > 0 })
+                {
+                    Buffer.BlockCopy(part, 0, assembled, offset, part.Length);
+                    offset += part.Length;
+                }
+            }
+
+            _replayParts = null;
+            _replayReceived = null;
+            wait = _replayWait;
         }
 
         try
         {
-            int length = parts.Sum(part => part.Length);
-            byte[] bytes = new byte[length];
-            int offset = 0;
-            foreach (byte[] part in parts)
-            {
-                Buffer.BlockCopy(part, 0, bytes, offset, part.Length);
-                offset += part.Length;
-            }
-
             PacketReader reader = new();
-            reader.Reset(bytes);
+            reader.Reset(assembled);
             CombatReplay replay = reader.Read<CombatReplay>();
-            _replayWait?.TrySetResult(replay);
+            wait?.TrySetResult(replay);
         }
         catch (Exception error)
         {
             RelayLog.Warn($"解析战斗回放失败: {error.Message}");
-            _replayWait?.TrySetResult(null);
+            wait?.TrySetResult(null);
         }
     }
 
@@ -294,6 +436,46 @@ internal static class RelayMessageHub
         else
         {
             CombatSeatRetainer.Release(message.PlayerId);
+        }
+    }
+
+    private static void OnCursorSync(ZRelayCursorSyncMessage message, ulong _)
+    {
+        _latestCursorSync = message;
+        if (RunManager.Instance.IsInProgress && !CombatReplayRebuild.IsReplaying)
+        {
+            ApplyCursorSync(message);
+        }
+    }
+
+    private static void ApplyCursorSync(ZRelayCursorSyncMessage message)
+    {
+        try
+        {
+            RunManager.Instance.ActionQueueSet.FastForwardNextActionId(message.NextActionId);
+            RunManager.Instance.ActionQueueSynchronizer.FastForwardHookId(message.NextHookId);
+            RunManager.Instance.ChecksumTracker.LoadReplayChecksums(null!, message.NextChecksumId);
+            if (message.ChoiceIds.Count > 0)
+            {
+                RunManager.Instance.PlayerChoiceSynchronizer.FastForwardChoiceIds(message.ChoiceIds);
+            }
+
+            if (message.NextRewardIds.Count > 0)
+            {
+                RunManager.Instance.RewardsSetSynchronizer.FastForwardRewardIds(message.NextRewardIds);
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"应用同步游标失败: {error.Message}");
+        }
+    }
+
+    private static void OnRejoinReady(ZRelayRejoinReadyMessage _, ulong senderId)
+    {
+        if (CombatSeatRetainer.ShouldRetain(senderId))
+        {
+            CombatSeatRetainer.Release(senderId);
         }
     }
 

@@ -110,6 +110,10 @@ internal static class Program
                 return SetInt(parts, value => engine.Apply(settings => settings.RateKilobytesPerSecond = value), engine);
             case "reorder":
                 return SetInt(parts, value => engine.Apply(settings => settings.ReorderPercent = value), engine);
+            case "cut":
+                _ = server.DropAllAsync();
+                Console.WriteLine($"已瞬断当前连接, 允许立即重连. {engine.Snapshot()}");
+                return true;
             case "down":
             case "disconnect":
                 engine.Apply(settings => settings.Disconnected = true);
@@ -175,11 +179,12 @@ internal static class Program
         Console.WriteLine("命令:");
         Console.WriteLine("  help                 显示帮助");
         Console.WriteLine("  status               查看当前规则和会话数");
-        Console.WriteLine("  loss <0-100>         UDP 丢包百分比; TCP 按同样概率断开当前连接");
+        Console.WriteLine("  loss <0-100>         UDP 丢包百分比; TCP 模拟丢包重传停顿");
         Console.WriteLine("  delay <ms>           双向基础延迟");
         Console.WriteLine("  jitter <ms>          额外随机抖动");
         Console.WriteLine("  rate <KB/s>          限速, 0 表示不限速");
         Console.WriteLine("  reorder <0-100>      UDP 乱序百分比");
+        Console.WriteLine("  cut                  瞬断当前连接一次, 允许立即重连");
         Console.WriteLine("  down / disconnect    立刻断开现有连接并拒绝新流量");
         Console.WriteLine("  up / reconnect       恢复通路");
         Console.WriteLine("  reset                清空全部弱网规则");

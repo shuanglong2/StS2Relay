@@ -128,7 +128,7 @@ internal sealed class GatewayServer : IAsyncDisposable
             try
             {
                 UdpReceiveResult received = await _udp.ReceiveAsync(cancellationToken).ConfigureAwait(false);
-                if (_engine.ShouldDropUdp())
+                if (_engine.IsDisconnected)
                 {
                     continue;
                 }
@@ -240,12 +240,7 @@ internal sealed class GatewayServer : IAsyncDisposable
                     break;
                 }
 
-                if (_engine.ShouldDropTcpSession())
-                {
-                    break;
-                }
-
-                TimeSpan delay = _engine.NextDelay(allowReorder: false);
+                TimeSpan delay = _engine.NextTcpDelay();
                 if (delay > TimeSpan.Zero)
                 {
                     await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
@@ -277,7 +272,7 @@ internal sealed class GatewayServer : IAsyncDisposable
             _options = options;
             _engine = engine;
             _sendToClient = sendToClient;
-            _upstream = new UdpClient(0);
+            _upstream = new UdpClient(_client.AddressFamily);
             _ = ReceiveFromServerAsync(_cts.Token);
         }
 
@@ -319,7 +314,7 @@ internal sealed class GatewayServer : IAsyncDisposable
                 try
                 {
                     UdpReceiveResult received = await _upstream.ReceiveAsync(cancellationToken).ConfigureAwait(false);
-                    if (_engine.ShouldDropUdp())
+                    if (_engine.IsDisconnected)
                     {
                         continue;
                     }

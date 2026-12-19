@@ -21,6 +21,10 @@ internal static class NetServiceSwapper
             }
 
             NetClient incoming = fresh.NetClient;
+            AccessTools.PropertySetter(typeof(NetClientGameService), nameof(NetClientGameService.NetClient))
+                ?.Invoke(fresh, new object?[] { null });
+            AccessTools.PropertySetter(typeof(NetClientGameService), nameof(NetClientGameService.IsConnected))
+                ?.Invoke(fresh, new object?[] { false });
             incoming._handler = live;
             live.Initialize(incoming, fresh.Platform);
             live.IsConnected = true;

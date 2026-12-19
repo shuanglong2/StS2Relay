@@ -1,10 +1,11 @@
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer;
-using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Multiplayer.Connection;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
@@ -17,7 +18,9 @@ using MegaCrit.Sts2.Core.Nodes.Screens.CustomRun;
 using MegaCrit.Sts2.Core.Nodes.Screens.DailyRun;
 using MegaCrit.Sts2.Core.Nodes.Screens.Dread;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Runs.History;
 using MegaCrit.Sts2.Core.Saves;
 using StS2Relay.Common;
 
@@ -25,50 +28,123 @@ namespace StS2Relay.Client;
 
 internal static class ReconnectRunner
 {
+    private static int _reconnecting;
+
     public static async Task<bool> LoadRejoinAsync(INetGameService netService, ClientRejoinResponseMessage response)
     {
+        RelayMessageHub.Ensure(netService);
+        if (response.combatState != null)
+        {
+            bool rebuilt = await CombatReplayRebuild.TryRebuildAsync(netService, response);
+            if (rebuilt)
+            {
+                ReconnectTicketStore.Clear();
+                SessionCoordinator.Release(HoldKind.CombatReconnectHold);
+                RelayMessageHub.SendRejoinReady(netService);
+            }
+
+            return rebuilt;
+        }
+
         using (ReloadGuards.Enter())
         {
             ReconnectOverlay.Show("正在接回原对局...");
             try
             {
-                netService.SetBufferMessages(true);
-                RunState runState = RunState.FromSerializable(response.serializableRun);
-                LoadRunLobby lobby = new(netService, new SilentLoadListener(), response.serializableRun);
-                await RunManager.Instance.SetUpSavedMultiplayer(runState, lobby);
-                ReloadGuards.AlignNumReloads(response.serializableRun.NumReloads);
-                RunManager.Instance.CombatStateSynchronizer.IsDisabled = true;
-                await NGame.Instance!.LoadRun(runState, response.serializableRun.PreFinishedRoom);
-                if (RunManager.Instance.RunLobby != null)
+                NGame? game = NGame.Instance;
+                if (game == null)
                 {
-                    NGame.Instance.RemoteCursorContainer.Initialize(
-                        RunManager.Instance.InputSynchronizer,
-                        RunManager.Instance.RunLobby.PlayerIds);
-                    NGame.Instance.ReactionContainer.InitializeNetworking(netService);
+                    return false;
                 }
 
-                if (response.combatState != null)
+                netService.SetBufferMessages(true);
+                if (RunManager.Instance.State != null)
                 {
-                    ReconnectOverlay.Show("正在原位同步战斗...");
-                    if (!VanillaCombatReconciler.ApplySnapshot(response.combatState))
+                    using (RelayMessageHub.ProtectService(netService))
                     {
-                        ReconnectOverlay.Show("原位同步失败, 正在 4 倍速回放...");
-                        await CombatReplayRebuild.TryRebuildAsync(netService, response);
+                        RunManager.Instance.CleanUp(graceful: false);
                     }
                 }
 
+                RunState runState = RunState.FromSerializable(response.serializableRun);
+                LoadRunLobby lobby = CombatReplayRebuild.CreatePopulatedLoadLobby(netService, response.serializableRun);
+                try
+                {
+                    await RunManager.Instance.SetUpSavedMultiplayer(runState, lobby);
+                }
+                finally
+                {
+                    lobby.CleanUp(disconnectSession: false);
+                }
+
+                ReloadGuards.AlignNumReloads(response.serializableRun.NumReloads);
+                RunManager.Instance.CombatStateSynchronizer.IsDisabled = true;
+
+                await PreloadManager.LoadRunAssets(runState.Players.Select(player => player.Character));
+                await PreloadManager.LoadActAssets(runState.Act);
+                RunManager.Instance.Launch();
+                netService.SetBufferMessages(true);
+                game.RootSceneContainer.SetCurrentScene(NRun.Create(runState));
+                await RunManager.Instance.GenerateMap();
+
+                AbstractRoom? targetRoom = AbstractRoom.FromSerializable(response.serializableRun.PreFinishedRoom, runState)
+                    ?? CreateNonCombatRoomFromHistory(runState);
+                await RunManager.Instance.LoadIntoLatestMapCoord(targetRoom);
+                if (RunManager.Instance.MapDrawingsToLoad != null && NRun.Instance != null)
+                {
+                    NRun.Instance.GlobalUi.MapScreen.Drawings.LoadDrawings(RunManager.Instance.MapDrawingsToLoad);
+                    RunManager.Instance.MapDrawingsToLoad = null;
+                }
+
+                if (RunManager.Instance.RunLobby != null)
+                {
+                    game.RemoteCursorContainer.Initialize(
+                        RunManager.Instance.InputSynchronizer,
+                        RunManager.Instance.RunLobby.PlayerIds);
+                    game.ReactionContainer.InitializeNetworking(netService);
+                }
+
+                RelayMessageHub.ApplyCachedCursorSync();
                 netService.SetBufferMessages(false);
                 ReconnectTicketStore.Clear();
                 ReconnectOverlay.Hide();
                 SessionCoordinator.Release(HoldKind.CombatReconnectHold);
+                RelayMessageHub.SendRejoinReady(netService);
                 return true;
             }
             catch (Exception error)
             {
                 RelayLog.Error($"重连接回失败: {error}");
-                ReconnectOverlay.Show("接回失败, 将尝试战斗回放重建.");
-                return await CombatReplayRebuild.TryRebuildAsync(netService, response);
+                ReconnectOverlay.Hide();
+                return false;
             }
+        }
+    }
+
+    private static AbstractRoom? CreateNonCombatRoomFromHistory(RunState state)
+    {
+        try
+        {
+            MapPointRoomHistoryEntry? latest = state.CurrentMapPointHistoryEntry?.Rooms.LastOrDefault();
+            if (latest == null)
+            {
+                return null;
+            }
+
+            return latest.RoomType switch
+            {
+                RoomType.Shop => new MerchantRoom(),
+                RoomType.RestSite => new RestSiteRoom(),
+                RoomType.Treasure => new TreasureRoom(state.CurrentActIndex),
+                RoomType.Map => new MapRoom(),
+                RoomType.Event when latest.ModelId != null => new EventRoom(ModelDb.GetById<EventModel>(latest.ModelId)),
+                _ => null
+            };
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"按历史恢复非战斗房间失败: {error.Message}");
+            return null;
         }
     }
 
@@ -79,13 +155,15 @@ internal static class ReconnectRunner
         {
             try
             {
-                if (!CombatManager.Instance.IsInProgress)
+                if (CombatManager.Instance.IsInProgress)
                 {
+                    __result.serializableRun.PreFinishedRoom = null;
                     return;
                 }
 
+                __result.combatState = null;
                 AbstractRoom? room = RunManager.Instance.State?.CurrentRoom;
-                if (room != null)
+                if (room is { IsPreFinished: true } && room is CombatRoom or EventRoom)
                 {
                     __result.serializableRun.PreFinishedRoom = room.ToSerializable();
                 }
@@ -122,12 +200,26 @@ internal static class ReconnectRunner
                 return true;
             }
 
-            if (info.GetReason() is NetError.Quit or NetError.QuitGameOver)
+            NetError reason = info.GetReason();
+            if (info.SelfInitiated ||
+                reason is NetError.Quit
+                    or NetError.QuitGameOver
+                    or NetError.HostAbandoned
+                    or NetError.Kicked
+                    or NetError.VersionMismatch
+                    or NetError.ModMismatch
+                    or NetError.InvalidJoin
+                    or NetError.RunInProgress)
             {
                 return true;
             }
 
-            RelayLog.Warn($"本地连接中断, 开始自动重连: {info.GetReason()}");
+            if (RunManager.Instance.IsAbandoned || RunManager.Instance.State?.IsGameOver == true)
+            {
+                return true;
+            }
+
+            RelayLog.Warn($"本地连接中断, 开始自动重连: {reason}");
             SaveTicket();
             _ = TryReconnectFromRunAsync();
             return false;
@@ -144,6 +236,7 @@ internal static class ReconnectRunner
 
         screen._loadingOverlay.Visible = true;
         JoinFlow joinFlow = screen._currentJoinFlow = new JoinFlow(new NetClientGameService(PeerVersionInfo.LocalDefault()), initializer);
+        RelayMessageHub.Ensure(joinFlow.NetService);
         screen._isJoining = true;
         try
         {
@@ -152,7 +245,12 @@ internal static class ReconnectRunner
             if (result.sessionState == RunSessionState.Running && result.rejoinResponse.HasValue)
             {
                 SaveTicket();
-                await LoadRejoinAsync(joinFlow.NetService, result.rejoinResponse.Value);
+                if (!await LoadRejoinAsync(joinFlow.NetService, result.rejoinResponse.Value))
+                {
+                    joinFlow.NetService.Disconnect(NetError.InternalError);
+                    RelayUi.ShowMessage("重连失败", "无法从房主恢复当前对局状态, 请重试.");
+                }
+
                 return;
             }
 
@@ -283,16 +381,58 @@ internal static class ReconnectRunner
         }
     }
 
-    private static bool AttachRejoinService(INetGameService freshService)
+    private static bool AttachRejoinService(INetGameService freshService, SerializableRun save)
     {
         INetGameService? live = RunManager.Instance.NetService;
-        return live != null && NetServiceSwapper.TryAttachClient(live, freshService);
+        if (live == null || !NetServiceSwapper.TryAttachClient(live, freshService))
+        {
+            return false;
+        }
+
+        RestoreClientLobbyRoster(live, save);
+        return true;
+    }
+
+    private static void RestoreClientLobbyRoster(INetGameService liveService, SerializableRun save)
+    {
+        try
+        {
+            RunLobby? lobby = RunManager.Instance.RunLobby;
+            if (lobby == null)
+            {
+                return;
+            }
+
+            bool isModded = liveService.LocalVersion.IsModded();
+            foreach (SerializablePlayer saved in save.Players)
+            {
+                if (lobby.Players.Any(existing => existing.id == saved.NetId))
+                {
+                    continue;
+                }
+
+                lobby.Players.Add(new RunLobbyPlayer
+                {
+                    id = saved.NetId,
+                    isModded = isModded
+                });
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"恢复客机大厅成员列表失败: {error.Message}");
+        }
     }
 
     private static async Task TryReconnectFromRunAsync()
     {
+        if (Interlocked.CompareExchange(ref _reconnecting, 1, 0) != 0)
+        {
+            return;
+        }
+
         ReconnectOverlay.Show("连接中断, 正在重连...");
-        HoldLease lease = SessionCoordinator.Acquire(
+        HoldLease? lease = SessionCoordinator.Acquire(
             CombatSeatRetainer.InCombat() ? HoldKind.CombatReconnectHold : HoldKind.SceneReloading);
         ReconnectTicket ticket = ReconnectTicketStore.Load() ?? BuildTicketFromConfig();
         ReconnectTicketStore.Save(ticket);
@@ -304,40 +444,59 @@ internal static class ReconnectRunner
             {
                 attempt++;
                 ReconnectOverlay.Show($"连接中断, 正在重连... 第 {attempt} 次");
+                JoinFlow? joinFlow = null;
                 try
                 {
                     IClientConnectionInitializer initializer = CreateInitializer(ticket);
-                    JoinFlow joinFlow = new(
+                    joinFlow = new JoinFlow(
                         new NetClientGameService(PeerVersionInfo.LocalDefault()),
                         initializer);
+                    RelayMessageHub.Ensure(joinFlow.NetService);
+                    joinFlow.CancelToken.CancelAfter(TimeSpan.FromSeconds(12));
                     JoinResult result = await joinFlow.Begin(NGame.Instance?.GetTree());
                     if (result.sessionState == RunSessionState.Running && result.rejoinResponse.HasValue)
                     {
-                        if (CombatSeatRetainer.InCombat() && RunManager.Instance.IsInProgress)
+                        ClientRejoinResponseMessage rejoin = result.rejoinResponse.Value;
+                        if (CombatSeatRetainer.InCombat() &&
+                            RunManager.Instance.IsInProgress &&
+                            rejoin.combatState != null &&
+                            AttachRejoinService(joinFlow.NetService, rejoin.serializableRun))
                         {
-                            if (!AttachRejoinService(joinFlow.NetService))
+                            INetGameService live = RunManager.Instance.NetService!;
+                            RelayMessageHub.ApplyCachedCursorSync();
+                            if (!VanillaCombatReconciler.MatchesCurrentState(rejoin.combatState) &&
+                                !VanillaCombatReconciler.ApplySnapshot(rejoin.combatState))
                             {
-                                await LoadRejoinAsync(joinFlow.NetService, result.rejoinResponse.Value);
-                                return;
+                                lease.Dispose();
+                                lease = null;
+                                await CombatReplayRebuild.TryRebuildAsync(live, rejoin);
                             }
 
-                            if (result.rejoinResponse.Value.combatState != null)
-                            {
-                                VanillaCombatReconciler.ApplySnapshot(result.rejoinResponse.Value.combatState);
-                            }
-
+                            ReconnectTicketStore.Clear();
                             ReconnectOverlay.Hide();
+                            RelayMessageHub.SendRejoinReady(live);
                             RelayLog.Info("战中重连已热替换客机连接.");
                             return;
                         }
 
-                        await LoadRejoinAsync(joinFlow.NetService, result.rejoinResponse.Value);
+                        lease.Dispose();
+                        lease = null;
+                        await LoadRejoinAsync(joinFlow.NetService, rejoin);
                         return;
                     }
+
+                    joinFlow.NetService.Disconnect(NetError.CancelledJoin, now: true);
                 }
                 catch (Exception error)
                 {
                     RelayLog.Warn($"重连尝试 {attempt} 失败: {error.Message}");
+                    try
+                    {
+                        joinFlow?.NetService.Disconnect(NetError.CancelledJoin, now: true);
+                    }
+                    catch
+                    {
+                    }
                 }
 
                 int delayMs = Math.Min(5000, 1000 * Math.Min(attempt, 5));
@@ -350,11 +509,20 @@ internal static class ReconnectRunner
                 await Task.Delay(remain < TimeSpan.FromMilliseconds(delayMs) ? remain : TimeSpan.FromMilliseconds(delayMs));
             }
 
-            ReconnectOverlay.Show("重连失败, 请回到加入页手动重连.");
+            ReconnectOverlay.Hide();
+            lease?.Dispose();
+            lease = null;
+            if (NGame.Instance != null)
+            {
+                await NGame.Instance.ReturnToMainMenu();
+            }
+
+            RelayUi.ShowMessage("重连超时", "自动重连已超时, 你仍可在加入房间界面重新加入对局.");
         }
         finally
         {
-            lease.Dispose();
+            lease?.Dispose();
+            Interlocked.Exchange(ref _reconnecting, 0);
         }
     }
 
@@ -433,30 +601,5 @@ internal static class ReconnectRunner
         }
 
         return new DirectClientInitializer(ticket.Host, ticket.Port, ticket.NetId);
-    }
-
-    private sealed class SilentLoadListener : ILoadRunLobbyListener
-    {
-        public void PlayerConnected(LoadRunLobbyPlayer player)
-        {
-        }
-
-        public void RemotePlayerDisconnected(ulong playerId)
-        {
-        }
-
-        public Task<bool> ShouldAllowRunToBegin() => Task.FromResult(true);
-
-        public void BeginRun()
-        {
-        }
-
-        public void PlayerReadyChanged(ulong playerId)
-        {
-        }
-
-        public void LocalPlayerDisconnected(NetErrorInfo info)
-        {
-        }
     }
 }

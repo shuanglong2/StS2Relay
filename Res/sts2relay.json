@@ -2,7 +2,7 @@
   "id": "sts2relay",
   "name": "杀戮尖塔2联机优化",
   "author": "FrostDragon",
-  "version": "2.4.2",
+  "version": "2.4.3",
   "description": "Steam, LAN, direct IP, and relay multiplayer with reconnect and desync recovery.",
   "has_dll": true,
   "has_pck": false,

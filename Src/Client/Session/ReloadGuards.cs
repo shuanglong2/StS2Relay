@@ -107,7 +107,9 @@ internal static class ReloadGuards
     {
         private static void Prefix(ref CancellationToken cancellationToken)
         {
-            if (_cancelWaits && SessionCoordinator.Current == HoldKind.SceneReloading)
+            if (_cancelWaits &&
+                !CombatReplayRebuild.IsReplaying &&
+                SessionCoordinator.Current == HoldKind.SceneReloading)
             {
                 cancellationToken = new CancellationToken(canceled: true);
             }

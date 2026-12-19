@@ -80,9 +80,15 @@ internal sealed class RelayNetClient : NetClient
                     RelayApi.ReadString(payload, "reason"),
                     RelayApi.ReadInt(payload, "remainingSeconds", 0));
             }
-            else if (eventName is "roster" or "room_closed")
+            else if (eventName is "resume" or "roster")
             {
                 RelayNetworkPause.Reset();
+            }
+            else if (eventName == "room_closed")
+            {
+                RelayNetworkPause.Reset();
+                HandleRoomClosed();
+                return;
             }
         }
 
@@ -141,6 +147,26 @@ internal sealed class RelayNetClient : NetClient
     {
         _link?.DebugAbort();
         HandleUnexpectedDisconnect();
+    }
+
+    private void HandleRoomClosed()
+    {
+        if (!_connected)
+        {
+            return;
+        }
+
+        _connected = false;
+        RelayLink? link = _link;
+        _link = null;
+        if (link != null)
+        {
+            _ = link.DisposeAsync();
+        }
+
+        RelayNameDirectory.EndSession();
+        RelayLog.Info("房主已关闭房间, 客机断开连接.");
+        _handler.OnDisconnectedFromHost(HostNetId, new NetErrorInfo(NetError.HostAbandoned, selfInitiated: false));
     }
 
     private void HandleUnexpectedDisconnect()

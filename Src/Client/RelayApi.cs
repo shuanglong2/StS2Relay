@@ -79,7 +79,9 @@ internal static class RelayRoomCatalog
             return room.Joinable || room.Reconnectable;
         }
 
-        return room.Joinable && room.Players.Count < room.MaxPlayers;
+        ulong localNetId = RelayConfig.ClientNetId;
+        bool hasOwnSeat = localNetId != 0 && room.Players.Any(player => player.NetId == localNetId);
+        return room.Joinable && (room.Players.Count < room.MaxPlayers || hasOwnSeat);
     }
 
     public static bool TryGetRoom(ulong displayId, out RelayRoomInfo room)
@@ -233,7 +235,9 @@ internal static class RelayApi
             using CancellationTokenSource timeout =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(4));
-            using UdpClient udp = new(AddressFamily.InterNetwork);
+            IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, timeout.Token);
+            AddressFamily family = addresses.FirstOrDefault()?.AddressFamily ?? AddressFamily.InterNetwork;
+            using UdpClient udp = new(family);
             udp.Connect(host, port);
             byte[] nonce = new byte[8];
             System.Security.Cryptography.RandomNumberGenerator.Fill(nonce);
@@ -434,210 +438,6 @@ internal static class RelayApi
     {
         return value.TryGetProperty(property, out JsonElement item) &&
                item.ValueKind == JsonValueKind.True;
-    }
-}
-
-internal sealed class RelayControlConnection : IAsyncDisposable
-{
-    private readonly string _host;
-    private readonly int _port;
-    private readonly Func<JsonObject> _resumeRequest;
-    private readonly CancellationTokenSource _cts = new();
-    private readonly SemaphoreSlim _sendLock = new(1, 1);
-    private TcpClient? _tcp;
-    private StreamReader? _reader;
-    private StreamWriter? _writer;
-    private Task? _receiveTask;
-    private int _disposed;
-
-    private RelayControlConnection(
-        string host,
-        int port,
-        Func<JsonObject> resumeRequest)
-    {
-        _host = host;
-        _port = port;
-        _resumeRequest = resumeRequest;
-    }
-
-    public event Action<JsonElement>? EventReceived;
-
-    public static async Task<(RelayControlConnection Connection, JsonElement Response)> EstablishAsync(
-        string host,
-        int port,
-        JsonObject initialRequest,
-        Func<JsonObject> resumeRequest,
-        CancellationToken cancellationToken)
-    {
-        RelayControlConnection connection = new(host, port, resumeRequest);
-        try
-        {
-            JsonElement response = await connection.ConnectAndHandshakeAsync(
-                initialRequest,
-                cancellationToken);
-            connection._receiveTask = Task.Run(
-                () => connection.ReceiveLoopAsync(connection._cts.Token));
-            return (connection, response);
-        }
-        catch
-        {
-            await connection.DisposeAsync();
-            throw;
-        }
-    }
-
-    public async Task SendAsync(JsonObject request, CancellationToken cancellationToken = default)
-    {
-        await _sendLock.WaitAsync(cancellationToken);
-        try
-        {
-            StreamWriter writer = _writer ?? throw new IOException("控制连接尚未建立。");
-            await writer.WriteLineAsync(
-                request.ToJsonString(RelayApi.JsonOptions).AsMemory(),
-                cancellationToken);
-        }
-        finally
-        {
-            _sendLock.Release();
-        }
-    }
-
-    public async Task<bool> TrySendAsync(JsonObject request)
-    {
-        try
-        {
-            await SendAsync(request, _cts.Token);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            return;
-        }
-        _cts.Cancel();
-        _tcp?.Dispose();
-        if (_receiveTask != null)
-        {
-            try
-            {
-                await _receiveTask;
-            }
-            catch
-            {
-            }
-        }
-        _reader?.Dispose();
-        _writer?.Dispose();
-        _sendLock.Dispose();
-        _cts.Dispose();
-    }
-
-    private async Task<JsonElement> ConnectAndHandshakeAsync(
-        JsonObject request,
-        CancellationToken cancellationToken)
-    {
-        TcpClient tcp = await RelayApi.ConnectTcpAsync(_host, _port, cancellationToken);
-        StreamReader reader = RelayApi.NewReader(tcp);
-        StreamWriter writer = RelayApi.NewWriter(tcp);
-        try
-        {
-            await writer.WriteLineAsync(
-                request.ToJsonString(RelayApi.JsonOptions).AsMemory(),
-                cancellationToken);
-            string? line = await reader.ReadLineAsync(cancellationToken);
-            if (line == null)
-            {
-                throw new IOException("服务器关闭了连接。");
-            }
-            using JsonDocument document = JsonDocument.Parse(line);
-            RelayApi.EnsureOk(document.RootElement);
-            if (document.RootElement.TryGetProperty("event", out _))
-            {
-                throw new IOException("服务器没有返回连接确认。");
-            }
-            _tcp = tcp;
-            _reader = reader;
-            _writer = writer;
-            return document.RootElement.Clone();
-        }
-        catch
-        {
-            reader.Dispose();
-            writer.Dispose();
-            tcp.Dispose();
-            throw;
-        }
-    }
-
-    private async Task ReceiveLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                StreamReader reader = _reader ?? throw new IOException("控制连接已丢失。");
-                string? line = await reader.ReadLineAsync(cancellationToken);
-                if (line == null)
-                {
-                    throw new IOException("控制连接已断开。");
-                }
-                using JsonDocument document = JsonDocument.Parse(line);
-                if (document.RootElement.TryGetProperty("event", out _))
-                {
-                    EventReceived?.Invoke(document.RootElement.Clone());
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch
-            {
-                if (!await ReconnectAsync(cancellationToken))
-                {
-                    break;
-                }
-            }
-        }
-    }
-
-    private async Task<bool> ReconnectAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                await Task.Delay(1000, cancellationToken);
-                _tcp?.Dispose();
-                _reader?.Dispose();
-                _writer?.Dispose();
-                _tcp = null;
-                _reader = null;
-                _writer = null;
-
-                JsonElement response = await ConnectAndHandshakeAsync(
-                    _resumeRequest(),
-                    cancellationToken);
-                _ = response;
-                RelayLog.Info($"控制连接已恢复：{_host}:{_port}");
-                return true;
-            }
-            catch (OperationCanceledException)
-            {
-                return false;
-            }
-            catch
-            {
-            }
-        }
-        return false;
     }
 }
 

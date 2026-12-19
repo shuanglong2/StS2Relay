@@ -157,23 +157,22 @@ internal sealed class DirectNetHost : NetHost
                 waited += 100;
                 if (waited >= 10000)
                 {
+                    _receivedHandshakes.RemoveAll(item => item.Conn.Peer == peer);
                     peer.Reset();
                     return;
                 }
             }
         }
 
+        _receivedHandshakes.RemoveAll(item => item.Conn.Peer == peer);
         ClientConnection conn = handshake.Value.Conn;
-        if (FindById(conn.NetId) != null)
+        ClientConnection? existing = FindById(conn.NetId);
+        if (existing != null)
         {
-            ENetPacket collision = ENetPacket.FromHandshakeResponse(new ENetHandshakeResponse
-            {
-                netId = conn.NetId,
-                status = ENetHandshakeStatus.IdCollision
-            });
-            conn.Peer.Send(0, collision.AllBytes, 1);
-            conn.Peer.PeerDisconnect();
-            return;
+            existing.Value.Peer.Reset();
+            _connectedPeers.Remove(existing.Value);
+            _peerSeen.Remove(existing.Value.Peer);
+            _handler.OnPeerDisconnected(existing.Value.NetId, new NetErrorInfo(NetError.Timeout, selfInitiated: false));
         }
 
         ENetPacket success = ENetPacket.FromHandshakeResponse(new ENetHandshakeResponse

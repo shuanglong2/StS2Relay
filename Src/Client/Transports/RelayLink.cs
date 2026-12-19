@@ -29,7 +29,7 @@ internal sealed class RelayLink : IAsyncDisposable
     private uint _sequence;
     private DateTime _lastUdpReceiveUtc = DateTime.UtcNow;
     private readonly TaskCompletionSource<bool> _udpBound = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private bool _disposed;
+    private int _disposed;
     private bool _controlAlive;
 
     public RelayLink(string host, int port)
@@ -46,7 +46,7 @@ internal sealed class RelayLink : IAsyncDisposable
     public string ClientToken { get; private set; } = string.Empty;
     public string ReclaimToken { get; private set; } = string.Empty;
     public ulong LocalNetId { get; private set; }
-    public bool IsControlAlive => !_disposed && _controlAlive;
+    public bool IsControlAlive => _disposed == 0 && _controlAlive;
 
     public async Task<JsonElement> ConnectAndRequestAsync(JsonObject request, CancellationToken cancellationToken)
     {
@@ -100,7 +100,8 @@ internal sealed class RelayLink : IAsyncDisposable
         }
 
         _cts = new CancellationTokenSource();
-        _udp = new UdpClient(AddressFamily.InterNetwork);
+        AddressFamily family = _tcp.Client.RemoteEndPoint?.AddressFamily ?? AddressFamily.InterNetwork;
+        _udp = new UdpClient(family);
         _udp.Connect(_host, _port);
         _mode = await ProbeUdpAsync(cancellationToken).ConfigureAwait(false) ? RelayDataMode.Udp : RelayDataMode.Tcp;
         _controlAlive = true;
@@ -171,12 +172,11 @@ internal sealed class RelayLink : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         _controlAlive = false;
         try
         {
@@ -375,18 +375,26 @@ internal sealed class RelayLink : IAsyncDisposable
 
     private async Task UdpLoopAsync(CancellationToken cancellationToken)
     {
-        if (_udp == null)
-        {
-            return;
-        }
-
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested && _disposed == 0)
             {
-                UdpReceiveResult result = await _udp.ReceiveAsync(cancellationToken);
-                _lastUdpReceiveUtc = DateTime.UtcNow;
-                HandleIncoming(result.Buffer);
+                UdpClient? udp = _udp;
+                if (udp == null)
+                {
+                    break;
+                }
+
+                try
+                {
+                    UdpReceiveResult result = await udp.ReceiveAsync(cancellationToken);
+                    _lastUdpReceiveUtc = DateTime.UtcNow;
+                    HandleIncoming(result.Buffer);
+                }
+                catch (SocketException) when (!cancellationToken.IsCancellationRequested && _disposed == 0)
+                {
+                    await Task.Delay(50, cancellationToken);
+                }
             }
         }
         catch (OperationCanceledException)
@@ -403,45 +411,57 @@ internal sealed class RelayLink : IAsyncDisposable
 
     private async Task TickLoopAsync(CancellationToken cancellationToken)
     {
+        int tick = 0;
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested && _disposed == 0)
             {
                 await Task.Delay(RelayConstants.ReliableRetryMilliseconds, cancellationToken);
-                if (_mode == RelayDataMode.Udp)
+                tick++;
+                try
                 {
-                    if (_udp != null)
+                    if (_mode == RelayDataMode.Udp)
                     {
-                        foreach (byte[] datagram in _reliable.CollectRetransmits(DateTime.UtcNow))
+                        UdpClient? udp = _udp;
+                        if (udp != null)
                         {
-                            await _udp.SendAsync(WrapHop(datagram));
+                            foreach (byte[] datagram in _reliable.CollectRetransmits(DateTime.UtcNow))
+                            {
+                                await udp.SendAsync(WrapHop(datagram));
+                            }
                         }
-                    }
 
-                    if (_udp == null ||
-                        (DateTime.UtcNow - _lastUdpReceiveUtc).TotalMilliseconds >
-                        RelayConstants.UdpFallbackSilenceMilliseconds)
-                    {
-                        await FallbackToTcpAsync(cancellationToken);
+                        if (udp == null ||
+                            (DateTime.UtcNow - _lastUdpReceiveUtc).TotalMilliseconds >
+                            RelayConstants.UdpFallbackSilenceMilliseconds)
+                        {
+                            await FallbackToTcpAsync(cancellationToken);
+                        }
+                        else if (tick % 3 == 0 && _sessionToken.Length == RelayWire.TokenBytes)
+                        {
+                            if (!string.IsNullOrWhiteSpace(HostToken) &&
+                                RelayWire.TryParseToken(RoomId, RelayWire.TokenBytes, out byte[] roomToken) &&
+                                RelayWire.TryParseToken(HostToken, RelayWire.HostTokenBytes, out byte[] hostToken))
+                            {
+                                await udp.SendAsync(RelayWire.HostHeartbeat(roomToken, hostToken), cancellationToken);
+                            }
+                            else
+                            {
+                                await udp.SendAsync(RelayWire.ClientHeartbeat(_sessionToken), cancellationToken);
+                            }
+                        }
                     }
-                    else if (_sessionToken.Length == RelayWire.TokenBytes)
+                    else if (tick % 3 == 0 && _controlAlive)
                     {
-                        if (!string.IsNullOrWhiteSpace(HostToken) &&
-                            RelayWire.TryParseToken(RoomId, RelayWire.TokenBytes, out byte[] roomToken) &&
-                            RelayWire.TryParseToken(HostToken, RelayWire.HostTokenBytes, out byte[] hostToken))
-                        {
-                            await _udp.SendAsync(RelayWire.HostHeartbeat(roomToken, hostToken), cancellationToken);
-                        }
-                        else
-                        {
-                            await _udp.SendAsync(RelayWire.ClientHeartbeat(_sessionToken), cancellationToken);
-                        }
+                        await SendJsonAsync(new JsonObject { ["action"] = "ping" }, cancellationToken);
                     }
                 }
-
-                if (_mode == RelayDataMode.Tcp)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
-                    await SendJsonAsync(new JsonObject { ["action"] = "ping" }, cancellationToken);
+                    break;
+                }
+                catch
+                {
                 }
             }
         }

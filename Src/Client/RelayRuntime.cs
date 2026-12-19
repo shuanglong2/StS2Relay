@@ -10,7 +10,6 @@ internal static class RelayNetworkPause
     private static readonly object Sync = new();
     private static Godot.Timer? _timer;
     private static bool _paused;
-    private static bool _treeWasPaused;
     private static bool _relayOwnsPause;
     private static string _reason = string.Empty;
     private static int _remainingSeconds;
@@ -73,15 +72,9 @@ internal static class RelayNetworkPause
         EnsureDetail(game);
         if (paused)
         {
-            if (!_relayOwnsPause)
-            {
-                _treeWasPaused = tree.Paused;
-                _relayOwnsPause = true;
-            }
-
+            _relayOwnsPause = true;
             game.TimeoutOverlay.ProcessMode = Node.ProcessModeEnum.Always;
             game.TimeoutOverlay.Visible = true;
-            tree.Paused = true;
             if (_detail != null)
             {
                 string channel = RelayConfig.Mode switch
@@ -100,8 +93,6 @@ internal static class RelayNetworkPause
         else if (_relayOwnsPause)
         {
             game.TimeoutOverlay.Visible = false;
-            tree.Paused = _treeWasPaused;
-            _treeWasPaused = false;
             _relayOwnsPause = false;
             if (_detail != null)
             {

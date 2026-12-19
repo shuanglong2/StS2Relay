@@ -84,11 +84,22 @@ public sealed class ImpairmentEngine
         }
     }
 
-    public bool ShouldDropTcpSession()
+    public TimeSpan NextTcpDelay()
     {
         lock (_gate)
         {
-            return _settings.Disconnected || Hit(_settings.LossPercent);
+            int delay = _settings.DelayMilliseconds;
+            if (_settings.JitterMilliseconds > 0)
+            {
+                delay += _random.Next(0, _settings.JitterMilliseconds + 1);
+            }
+
+            if (Hit(_settings.LossPercent))
+            {
+                delay += Math.Max(200, _settings.DelayMilliseconds * 2 + 150);
+            }
+
+            return TimeSpan.FromMilliseconds(Math.Max(0, delay));
         }
     }
 

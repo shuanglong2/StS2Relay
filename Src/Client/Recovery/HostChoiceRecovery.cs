@@ -15,21 +15,27 @@ internal static class HostChoiceRecovery
 
     public static void Remember(ulong playerId, uint choiceId, NetPlayerChoiceResult result)
     {
-        Recent.Enqueue((playerId, choiceId, result));
-        while (Recent.Count > Capacity)
+        lock (Recent)
         {
-            Recent.Dequeue();
+            Recent.Enqueue((playerId, choiceId, result));
+            while (Recent.Count > Capacity)
+            {
+                Recent.Dequeue();
+            }
         }
     }
 
     public static bool TryGet(ulong playerId, uint choiceId, out NetPlayerChoiceResult result)
     {
-        foreach ((ulong storedPlayer, uint storedChoice, NetPlayerChoiceResult storedResult) in Recent)
+        lock (Recent)
         {
-            if (storedPlayer == playerId && storedChoice == choiceId)
+            foreach ((ulong storedPlayer, uint storedChoice, NetPlayerChoiceResult storedResult) in Recent)
             {
-                result = storedResult;
-                return true;
+                if (storedPlayer == playerId && storedChoice == choiceId)
+                {
+                    result = storedResult;
+                    return true;
+                }
             }
         }
 
@@ -54,13 +60,26 @@ internal static class HostChoiceRecovery
             ulong playerId = player.NetId;
             _ = Task.Run(async () =>
             {
-                await Task.Delay(2000);
-                try
+                for (int attempt = 0; attempt < 6; attempt++)
                 {
-                    Callable.From(() => Recover(playerId, choiceId)).CallDeferred();
-                }
-                catch
-                {
+                    await Task.Delay(2000);
+                    bool waiting = false;
+                    try
+                    {
+                        waiting = IsStillWaiting(playerId, choiceId);
+                        if (waiting)
+                        {
+                            Callable.From(() => Recover(playerId, choiceId)).CallDeferred();
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    if (!waiting)
+                    {
+                        break;
+                    }
                 }
             });
         }
