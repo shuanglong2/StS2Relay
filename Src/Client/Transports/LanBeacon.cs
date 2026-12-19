@@ -68,6 +68,9 @@ internal static class LanBeacon
             {
                 break;
             }
+            catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionReset)
+            {
+            }
             catch (SocketException)
             {
                 break;
@@ -91,10 +94,17 @@ internal static class LanBeacon
                     gamePort,
                     1,
                     4));
-                foreach (IPEndPoint target in BroadcastTargets())
+                foreach (IPEndPoint target in BroadcastTargets().Distinct())
                 {
-                    await udp.SendAsync(packet, target, cancellationToken);
+                    try
+                    {
+                        await udp.SendAsync(packet, target, cancellationToken);
+                    }
+                    catch (SocketException)
+                    {
+                    }
                 }
+
                 await Task.Delay(TimeSpan.FromMilliseconds(1500), cancellationToken);
             }
             catch (OperationCanceledException)

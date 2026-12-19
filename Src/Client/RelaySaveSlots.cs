@@ -45,7 +45,11 @@ internal static class RelaySaveSlots
 
     public static void PrepareHostSave(ref SerializableRun run)
     {
-        if (!RelayConfig.IsUsable || run.Players.Count == 0)
+        if (!ModGuard.AllowsGameplay ||
+            !RelayConfig.Enabled ||
+            RelayConfig.Mode == LinkMode.Steam ||
+            (RelayConfig.Mode == LinkMode.Relay && !RelayConfig.IsUsable) ||
+            run.Players.Count == 0)
         {
             return;
         }
@@ -235,17 +239,32 @@ internal static class RelaySaveSlots
 
     private static void ReplaceIds(JsonNode node, ulong oldId, ulong newId)
     {
+        string oldKey = oldId.ToString(CultureInfo.InvariantCulture);
+        string newKey = newId.ToString(CultureInfo.InvariantCulture);
         if (node is JsonObject obj)
         {
             List<string> keys = obj.Select(pair => pair.Key).ToList();
             foreach (string key in keys)
             {
                 JsonNode? child = obj[key];
+                if (string.Equals(key, oldKey, StringComparison.Ordinal) && !obj.ContainsKey(newKey))
+                {
+                    obj.Remove(oldKey);
+                    if (child != null)
+                    {
+                        ReplaceIds(child, oldId, newId);
+                    }
+
+                    obj[newKey] = child;
+                    continue;
+                }
+
                 if (child is JsonValue value && IsPlayerIdProperty(key) && TryReadId(value, out ulong id) && id == oldId)
                 {
                     obj[key] = JsonValue.Create(newId);
                     continue;
                 }
+
                 if (child != null)
                 {
                     ReplaceIds(child, oldId, newId);
@@ -325,28 +344,23 @@ internal static class RelaySaveSlots
 
 internal static class RelaySavePatches
 {
-    [HarmonyPatch(typeof(NMultiplayerSubmenu), "StartHostAsync")]
-    private static class HostStartLoadPatch
-    {
-        private static void Prefix(ref SerializableRun run)
-        {
-            RelaySaveSlots.PrepareHostSave(ref run);
-        }
-    }
-
     [HarmonyPatch(typeof(RunManager), nameof(RunManager.CanonicalizeSave))]
     private static class CanonicalizeHostIdPatch
     {
         private static void Prefix(SerializableRun save, ref ulong localPlayerId)
         {
             ulong requestedId = localPlayerId;
-            if (!RelayConfig.IsUsable ||
+            if (!ModGuard.AllowsGameplay ||
+                !RelayConfig.Enabled ||
+                RelayConfig.Mode == LinkMode.Steam ||
+                (RelayConfig.Mode == LinkMode.Relay && !RelayConfig.IsUsable) ||
                 save.Players.Any(player => player.NetId == requestedId) ||
                 save.Players.All(player => player.NetId != 1))
             {
                 return;
             }
-            RelayLog.Info($"多人存档已迁移为中转房主 ID，使用 1 代替 {localPlayerId} 校验。");
+
+            RelayLog.Info($"多人存档已迁移为联机房主 ID, 使用 1 代替 {localPlayerId} 校验.");
             localPlayerId = 1;
         }
     }

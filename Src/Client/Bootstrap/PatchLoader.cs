@@ -7,7 +7,17 @@ internal static class PatchLoader
 {
     public static void ApplyAll(Harmony harmony)
     {
-        foreach (Type type in typeof(Entry).Assembly.GetTypes())
+        IEnumerable<Type> types;
+        try
+        {
+            types = typeof(Entry).Assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException error)
+        {
+            types = error.Types.Where(type => type != null)!;
+        }
+
+        foreach (Type type in types)
         {
             if (type.GetCustomAttribute<HarmonyPatch>() == null)
             {

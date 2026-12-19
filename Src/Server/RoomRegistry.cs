@@ -20,9 +20,14 @@ internal sealed class PeerSession
     public required string Name { get; set; }
     public required bool IsHost { get; init; }
     public DateTime LastSeen { get; set; } = DateTime.UtcNow;
+    public DateTime LastUdpUtc { get; set; } = DateTime.MinValue;
+    public DateTime LastHeartbeatUtc { get; set; } = DateTime.MinValue;
     public IPEndPoint? UdpEndpoint { get; set; }
+    public IPEndPoint? LastHeartbeatEndpoint { get; set; }
+    public IPEndPoint? LastUnboundEndpoint { get; set; }
     public ControlConnection? Control { get; set; }
     public RelayDataMode DataMode { get; set; } = RelayDataMode.Tcp;
+    public uint UdpGeneration { get; set; } = 1;
     public ReliableUdpEngine Reliable { get; } = new();
     public Room? Room { get; set; }
     public bool ExpiredNotified { get; set; }
@@ -87,24 +92,88 @@ internal sealed class RoomRegistry
         }
     }
 
+    public static IPEndPoint NormalizeEndpoint(IPEndPoint endpoint) =>
+        endpoint.Address.IsIPv4MappedToIPv6
+            ? new IPEndPoint(endpoint.Address.MapToIPv4(), endpoint.Port)
+            : endpoint;
+
     public void BindEndpoint(PeerSession peer, IPEndPoint endpoint)
     {
-        if (peer.UdpEndpoint != null)
+        endpoint = NormalizeEndpoint(endpoint);
+        if (peer.UdpEndpoint != null &&
+            _peersByEndpoint.TryGetValue(peer.UdpEndpoint, out PeerSession? selfOwner) &&
+            ReferenceEquals(selfOwner, peer))
         {
             _peersByEndpoint.Remove(peer.UdpEndpoint);
         }
 
+        if (_peersByEndpoint.TryGetValue(endpoint, out PeerSession? previous) &&
+            !ReferenceEquals(previous, peer))
+        {
+            previous.LastUnboundEndpoint = previous.UdpEndpoint;
+            previous.UdpEndpoint = null;
+        }
+
         peer.UdpEndpoint = endpoint;
+        peer.LastUdpUtc = DateTime.UtcNow;
         _peersByEndpoint[endpoint] = peer;
+    }
+
+    public void BindHeartbeatEndpoint(PeerSession peer, IPEndPoint endpoint)
+    {
+        BindEndpoint(peer, endpoint);
+        peer.LastHeartbeatEndpoint = endpoint;
+        peer.LastHeartbeatUtc = DateTime.UtcNow;
     }
 
     public void UnbindEndpoint(PeerSession peer)
     {
         if (peer.UdpEndpoint != null)
         {
-            _peersByEndpoint.Remove(peer.UdpEndpoint);
+            peer.LastUnboundEndpoint = peer.UdpEndpoint;
+            if (_peersByEndpoint.TryGetValue(peer.UdpEndpoint, out PeerSession? owner) &&
+                ReferenceEquals(owner, peer))
+            {
+                _peersByEndpoint.Remove(peer.UdpEndpoint);
+            }
+
             peer.UdpEndpoint = null;
         }
+
+        peer.LastUdpUtc = DateTime.MinValue;
+        peer.LastHeartbeatUtc = DateTime.MinValue;
+        peer.LastHeartbeatEndpoint = null;
+    }
+
+    public void ResetUdpSession(PeerSession peer)
+    {
+        UnbindEndpoint(peer);
+        peer.Reliable.Reset();
+        peer.UdpGeneration++;
+        if (peer.UdpGeneration == 0)
+        {
+            peer.UdpGeneration = 1;
+        }
+
+        peer.DataMode = RelayDataMode.Tcp;
+    }
+
+    public bool CanAcceptHopEndpoint(PeerSession peer, IPEndPoint remote)
+    {
+        remote = NormalizeEndpoint(remote);
+        if (peer.UdpEndpoint == null || peer.UdpEndpoint.Equals(remote))
+        {
+            return true;
+        }
+
+        if (peer.LastHeartbeatEndpoint != null &&
+            peer.LastHeartbeatEndpoint.Equals(remote) &&
+            peer.LastHeartbeatUtc >= peer.LastUdpUtc)
+        {
+            return true;
+        }
+
+        return (DateTime.UtcNow - peer.LastUdpUtc).TotalSeconds >= 2;
     }
 
     public bool TryGetById(string roomId, out Room? room) => _byId.TryGetValue(roomId, out room);
@@ -124,12 +193,14 @@ internal sealed class RoomRegistry
         _peersByToken.TryGetValue(RelayWire.TokenText(token), out peer);
 
     public bool TryGetPeer(IPEndPoint endpoint, out PeerSession? peer) =>
-        _peersByEndpoint.TryGetValue(endpoint, out peer);
+        _peersByEndpoint.TryGetValue(NormalizeEndpoint(endpoint), out peer);
 
     public void RemovePeer(PeerSession peer)
     {
         _peersByToken.Remove(RelayWire.TokenText(peer.Token));
-        if (peer.UdpEndpoint != null)
+        if (peer.UdpEndpoint != null &&
+            _peersByEndpoint.TryGetValue(peer.UdpEndpoint, out PeerSession? owner) &&
+            ReferenceEquals(owner, peer))
         {
             _peersByEndpoint.Remove(peer.UdpEndpoint);
         }

@@ -18,6 +18,7 @@ public sealed class ReliableUdpEngine
     private uint _nextDeliverSeq = 1;
     private uint _lastAck;
     private uint _sackBits;
+    private bool _ackDirty;
     private DateTime _lastReceiveUtc = DateTime.UtcNow;
     private DateTime _lastSendUtc = DateTime.UtcNow;
 
@@ -42,6 +43,7 @@ public sealed class ReliableUdpEngine
             _nextDeliverSeq = 1;
             _lastAck = 0;
             _sackBits = 0;
+            _ackDirty = false;
             _lastReceiveUtc = DateTime.UtcNow;
             _lastSendUtc = DateTime.UtcNow;
         }
@@ -62,7 +64,17 @@ public sealed class ReliableUdpEngine
     {
         lock (_sync)
         {
-            return _unacked.OrderBy(pair => pair.Key).Select(pair => pair.Value.Payload).ToList();
+            if (_unacked.Count == 0)
+            {
+                return Array.Empty<byte[]>();
+            }
+
+            List<byte[]> ordered = _unacked
+                .OrderBy(pair => pair.Key, Comparer<uint>.Create((a, b) => SeqCompare(a, b)))
+                .Select(pair => pair.Value.Payload)
+                .ToList();
+            _unacked.Clear();
+            return ordered;
         }
     }
 
@@ -74,7 +86,13 @@ public sealed class ReliableUdpEngine
         lock (_sync)
         {
             uint seq = _nextSendSeq++;
-            byte[] datagram = Build(ReliableDatagramKind.Data, seq, payload);
+            if (_nextSendSeq == 0)
+            {
+                _nextSendSeq = 1;
+            }
+
+            _ackDirty = false;
+            byte[] datagram = BuildLocked(ReliableDatagramKind.Data, seq, payload);
             _unacked[seq] = new PendingReliable(datagram, payload.ToArray(), DateTime.UtcNow);
             _lastSendUtc = DateTime.UtcNow;
             return datagram;
@@ -86,11 +104,15 @@ public sealed class ReliableUdpEngine
         List<byte[]> packets = new();
         lock (_sync)
         {
-            foreach (PendingReliable pending in _unacked.Values)
+            foreach (KeyValuePair<uint, PendingReliable> pair in _unacked
+                .OrderBy(item => item.Key, Comparer<uint>.Create((a, b) => SeqCompare(a, b))))
             {
+                PendingReliable pending = pair.Value;
                 if ((utcNow - pending.LastSentUtc).TotalMilliseconds >= RelayConstants.ReliableRetryMilliseconds)
                 {
                     pending.LastSentUtc = utcNow;
+                    BinaryPrimitives.WriteUInt32BigEndian(pending.Datagram.AsSpan(5, 4), _lastAck);
+                    BinaryPrimitives.WriteUInt32BigEndian(pending.Datagram.AsSpan(9, 4), _sackBits);
                     packets.Add(pending.Datagram);
                 }
             }
@@ -103,12 +125,13 @@ public sealed class ReliableUdpEngine
     {
         lock (_sync)
         {
-            if (_lastAck == 0 && _sackBits == 0)
+            if (!_ackDirty || (_lastAck == 0 && _sackBits == 0))
             {
                 return null;
             }
 
-            return Build(ReliableDatagramKind.Ack, 0, ReadOnlySpan<byte>.Empty);
+            _ackDirty = false;
+            return BuildLocked(ReliableDatagramKind.Ack, 0, ReadOnlySpan<byte>.Empty);
         }
     }
 
@@ -142,20 +165,31 @@ public sealed class ReliableUdpEngine
                 return delivered;
             }
 
-            if (seq < _nextDeliverSeq || _received.ContainsKey(seq))
+            if (SeqLessThan(seq, _nextDeliverSeq) || _received.ContainsKey(seq))
+            {
+                _ackDirty = true;
+                return delivered;
+            }
+
+            uint distance = seq - _nextDeliverSeq;
+            if (distance >= RelayConstants.ReliableWindow)
             {
                 return delivered;
             }
 
             _received[seq] = payload.ToArray();
-            RefreshAckLocked();
             while (_received.Remove(_nextDeliverSeq, out byte[]? ready))
             {
                 delivered.Add(ready);
                 _nextDeliverSeq++;
+                if (_nextDeliverSeq == 0)
+                {
+                    _nextDeliverSeq = 1;
+                }
             }
 
             RefreshAckLocked();
+            _ackDirty = true;
         }
 
         return delivered;
@@ -163,9 +197,19 @@ public sealed class ReliableUdpEngine
 
     private void ApplyAckLocked(uint ack, uint sack)
     {
-        if (ack > 0)
+        if (_unacked.Count == 0)
         {
-            List<uint> done = _unacked.Keys.Where(seq => seq <= ack).ToList();
+            return;
+        }
+
+        if (ack != 0)
+        {
+            if (!SeqLessThan(ack, _nextSendSeq))
+            {
+                return;
+            }
+
+            List<uint> done = _unacked.Keys.Where(seq => SeqCompare(seq, ack) <= 0).ToList();
             foreach (uint seq in done)
             {
                 _unacked.Remove(seq);
@@ -179,7 +223,16 @@ public sealed class ReliableUdpEngine
                 continue;
             }
 
-            _unacked.Remove(ack + 1 + (uint)bit);
+            uint candidate = ack + 1 + (uint)bit;
+            if (candidate == 0)
+            {
+                candidate = 1;
+            }
+
+            if (SeqLessThan(candidate, _nextSendSeq))
+            {
+                _unacked.Remove(candidate);
+            }
         }
     }
 
@@ -190,6 +243,11 @@ public sealed class ReliableUdpEngine
         for (int bit = 0; bit < 32; bit++)
         {
             uint seq = _nextDeliverSeq + (uint)bit;
+            if (seq == 0)
+            {
+                seq = 1;
+            }
+
             if (_received.ContainsKey(seq))
             {
                 _sackBits |= 1u << bit;
@@ -199,18 +257,26 @@ public sealed class ReliableUdpEngine
 
     private byte[] Build(ReliableDatagramKind kind, uint seq, ReadOnlySpan<byte> payload)
     {
+        lock (_sync)
+        {
+            return BuildLocked(kind, seq, payload);
+        }
+    }
+
+    private byte[] BuildLocked(ReliableDatagramKind kind, uint seq, ReadOnlySpan<byte> payload)
+    {
         byte[] datagram = new byte[13 + payload.Length];
         datagram[0] = (byte)kind;
         BinaryPrimitives.WriteUInt32BigEndian(datagram.AsSpan(1, 4), seq);
-        lock (_sync)
-        {
-            BinaryPrimitives.WriteUInt32BigEndian(datagram.AsSpan(5, 4), _lastAck);
-            BinaryPrimitives.WriteUInt32BigEndian(datagram.AsSpan(9, 4), _sackBits);
-        }
-
+        BinaryPrimitives.WriteUInt32BigEndian(datagram.AsSpan(5, 4), _lastAck);
+        BinaryPrimitives.WriteUInt32BigEndian(datagram.AsSpan(9, 4), _sackBits);
         payload.CopyTo(datagram.AsSpan(13));
         return datagram;
     }
+
+    private static bool SeqLessThan(uint left, uint right) => (int)(left - right) < 0;
+
+    private static int SeqCompare(uint left, uint right) => left == right ? 0 : ((int)(left - right) < 0 ? -1 : 1);
 
     private sealed class PendingReliable
     {

@@ -102,6 +102,8 @@ internal static class VanillaCombatReconciler
                 int oldGold = player.Gold;
                 int oldTurn = player.PlayerCombatState.TurnNumber;
                 PlayerTurnPhase oldPhase = player.PlayerCombatState.Phase;
+                var oldPlayerRng = player.PlayerRng.ToSerializable();
+                var oldRelicBag = player.RelicGrabBag.ToSerializable();
                 restore.Add(() =>
                 {
                     player.PlayerCombatState.Energy = oldEnergy;
@@ -109,6 +111,8 @@ internal static class VanillaCombatReconciler
                     player.Gold = oldGold;
                     player.PlayerCombatState.TurnNumber = oldTurn;
                     player.PlayerCombatState.Phase = oldPhase;
+                    player.PlayerRng.LoadFromSerializable(oldPlayerRng);
+                    player.RelicGrabBag.LoadFromSerializable(oldRelicBag);
                 });
                 player.PlayerCombatState.Energy = playerState.energy;
                 player.PlayerCombatState.Stars = playerState.stars;
@@ -122,8 +126,10 @@ internal static class VanillaCombatReconciler
 
             List<uint> oldChoiceIds = RunManager.Instance.PlayerChoiceSynchronizer.ChoiceIds.ToList();
             List<int> oldRewardIds = RunManager.Instance.RewardsSetSynchronizer.GetNextRewardIds().ToList();
+            var oldRunRng = run.Rng.ToSerializable();
             restore.Add(() =>
             {
+                run.Rng.LoadFromSerializable(oldRunRng);
                 RunManager.Instance.PlayerChoiceSynchronizer.FastForwardChoiceIds(oldChoiceIds);
                 RunManager.Instance.RewardsSetSynchronizer.FastForwardRewardIds(oldRewardIds);
             });

@@ -24,7 +24,7 @@ public sealed class ImpairmentSettings
         LossPercent = Math.Clamp(LossPercent, 0, 100);
         DelayMilliseconds = Math.Clamp(DelayMilliseconds, 0, 60_000);
         JitterMilliseconds = Math.Clamp(JitterMilliseconds, 0, 60_000);
-        RateKilobytesPerSecond = Math.Max(0, RateKilobytesPerSecond);
+        RateKilobytesPerSecond = Math.Clamp(RateKilobytesPerSecond, 0, 1_000_000);
         ReorderPercent = Math.Clamp(ReorderPercent, 0, 100);
     }
 
@@ -140,7 +140,7 @@ public sealed class ImpairmentEngine
                     return;
                 }
 
-                RefillLocked();
+                RefillLocked(bytes);
                 if (_tokens >= bytes)
                 {
                     _tokens -= bytes;
@@ -148,7 +148,7 @@ public sealed class ImpairmentEngine
                 }
 
                 double missing = bytes - _tokens;
-                wait = TimeSpan.FromSeconds(missing / Math.Max(1, BytesPerSecond));
+                wait = TimeSpan.FromSeconds(missing / Math.Max(1.0, BytesPerSecond));
             }
 
             if (wait < TimeSpan.FromMilliseconds(1))
@@ -160,15 +160,16 @@ public sealed class ImpairmentEngine
         }
     }
 
-    private int BytesPerSecond => Math.Max(0, _settings.RateKilobytesPerSecond) * 1024;
+    private double BytesPerSecond => Math.Max(0L, _settings.RateKilobytesPerSecond) * 1024.0;
 
-    private void RefillLocked()
+    private void RefillLocked(int requiredBytes = 1)
     {
         DateTime now = DateTime.UtcNow;
-        double elapsed = (now - _lastRefillUtc).TotalSeconds;
+        double elapsed = Math.Max(0.0, (now - _lastRefillUtc).TotalSeconds);
         _lastRefillUtc = now;
-        int capacity = Math.Max(BytesPerSecond, 1);
-        _tokens = Math.Min(capacity, _tokens + elapsed * capacity);
+        double rate = Math.Max(BytesPerSecond, 1.0);
+        double capacity = Math.Max(rate, requiredBytes);
+        _tokens = Math.Min(capacity, _tokens + elapsed * rate);
     }
 
     private bool Hit(int percent) => percent > 0 && _random.Next(100) < percent;

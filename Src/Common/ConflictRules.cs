@@ -17,14 +17,15 @@ public static class ConflictRules
         }
 
         if (name.Contains("StS2Relay", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("sts2relay", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("BaseLib", StringComparison.OrdinalIgnoreCase) ||
             name.Contains("RitsuLib", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        if (name.StartsWith("AutoReconnect", StringComparison.OrdinalIgnoreCase))
+        if (name.StartsWith("AutoReconnect", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains(".AutoReconnect", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("+AutoReconnect", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }

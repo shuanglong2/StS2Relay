@@ -49,12 +49,21 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
     private readonly RelayRoomInfo _room;
     private readonly ulong _netId;
     private readonly string _nickname;
+    private readonly string? _serverHost;
+    private readonly int? _serverPort;
 
-    public RelayClientInitializer(RelayRoomInfo room, ulong netId, string nickname)
+    public RelayClientInitializer(
+        RelayRoomInfo room,
+        ulong netId,
+        string nickname,
+        string? serverHost = null,
+        int? serverPort = null)
     {
         _room = room;
         _netId = netId;
         _nickname = nickname;
+        _serverHost = serverHost;
+        _serverPort = serverPort;
     }
 
     public PlatformType Platform => PlatformType.None;
@@ -65,7 +74,7 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
         INetClientGameService netService,
         CancellationToken cancelToken = default)
     {
-        RelayNetClient client = new(netService, _room, _netId, _nickname);
+        RelayNetClient client = new(netService, _room, _netId, _nickname, _serverHost, _serverPort);
         netService.Initialize(client, PlatformType.None);
         return await client.ConnectAsync(cancelToken);
     }

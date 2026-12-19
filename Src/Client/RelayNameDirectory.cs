@@ -17,7 +17,19 @@ internal static class RelayNameDirectory
 
     public static void EndSession()
     {
-        Interlocked.Decrement(ref _activeSessions);
+        while (true)
+        {
+            int current = Volatile.Read(ref _activeSessions);
+            if (current <= 0)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _activeSessions, current - 1, current) == current)
+            {
+                return;
+            }
+        }
     }
 
     public static void Register(ulong netId, string? name)

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
@@ -12,7 +13,10 @@ namespace StS2Relay.Client;
 
 internal static class RelayMessageHub
 {
-    private static readonly HashSet<INetGameService> Registered = new();
+    private static readonly ConditionalWeakTable<INetGameService, object> Registered = new();
+    private static readonly object ProtectLock = new();
+    private static readonly Dictionary<INetGameService, int> ProtectedCounts =
+        new(ReferenceEqualityComparer.Instance);
     private static readonly object ReplayLock = new();
     private static List<byte[]?>? _replayParts;
     private static bool[]? _replayReceived;
@@ -21,25 +25,87 @@ internal static class RelayMessageHub
     private static TaskCompletionSource<CombatReplay?>? _replayWait;
     private static ZRelayCursorSyncMessage? _latestCursorSync;
     private static HoldLease? _clientHealLease;
-    private static INetGameService? _protectedService;
+    private static uint _activeHostHealChecksumId;
+
+    public static bool IsProtected(INetGameService? service)
+    {
+        if (service == null)
+        {
+            return false;
+        }
+
+        lock (ProtectLock)
+        {
+            return ProtectedCounts.GetValueOrDefault(service) > 0;
+        }
+    }
 
     public static IDisposable ProtectService(INetGameService service)
     {
-        _protectedService = service;
+        lock (ProtectLock)
+        {
+            ProtectedCounts[service] = ProtectedCounts.GetValueOrDefault(service) + 1;
+        }
+
         return new ProtectedServiceScope(service);
+    }
+
+    public static void ClearCachedCursorSync()
+    {
+        lock (ReplayLock)
+        {
+            _latestCursorSync = null;
+        }
+    }
+
+    public static void ClearRunState()
+    {
+        HoldLease? healLease;
+        TaskCompletionSource<CombatReplay?>? wait;
+        lock (ReplayLock)
+        {
+            _latestCursorSync = null;
+            _activeReplayRequestId = 0;
+            _replayParts = null;
+            _replayReceived = null;
+            wait = _replayWait;
+            _replayWait = null;
+            healLease = _clientHealLease;
+            _clientHealLease = null;
+            _activeHostHealChecksumId = 0;
+        }
+
+        wait?.TrySetResult(null);
+        healLease?.Dispose();
     }
 
     private sealed class ProtectedServiceScope : IDisposable
     {
         private readonly INetGameService _service;
+        private int _disposed;
 
         public ProtectedServiceScope(INetGameService service) => _service = service;
 
         public void Dispose()
         {
-            if (ReferenceEquals(_protectedService, _service))
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
-                _protectedService = null;
+                return;
+            }
+
+            lock (ProtectLock)
+            {
+                if (ProtectedCounts.TryGetValue(_service, out int count))
+                {
+                    if (count <= 1)
+                    {
+                        ProtectedCounts.Remove(_service);
+                    }
+                    else
+                    {
+                        ProtectedCounts[_service] = count - 1;
+                    }
+                }
             }
         }
     }
@@ -53,10 +119,12 @@ internal static class RelayMessageHub
 
         lock (Registered)
         {
-            if (!Registered.Add(service))
+            if (Registered.TryGetValue(service, out _))
             {
                 return;
             }
+
+            Registered.Add(service, new object());
         }
 
         service.RegisterMessageHandler<ZRelayHealSnapshotMessage>(OnHealSnapshot);
@@ -68,6 +136,7 @@ internal static class RelayMessageHub
         service.RegisterMessageHandler<ZRelaySeatMessage>(OnSeat);
         service.RegisterMessageHandler<ZRelayCursorSyncMessage>(OnCursorSync);
         service.RegisterMessageHandler<ZRelayRejoinReadyMessage>(OnRejoinReady);
+        RelaySlCoordinator.RegisterHandlers(service);
     }
 
     public static void SendHealSnapshot(ulong peerId, uint checksumId, NetFullCombatState snapshot)
@@ -76,6 +145,11 @@ internal static class RelayMessageHub
         if (service == null)
         {
             return;
+        }
+
+        lock (ReplayLock)
+        {
+            _activeHostHealChecksumId = checksumId;
         }
 
         Ensure(service);
@@ -119,6 +193,11 @@ internal static class RelayMessageHub
         lock (ReplayLock)
         {
             requestId = ++_nextReplayRequestId;
+            if (requestId == 0)
+            {
+                requestId = ++_nextReplayRequestId;
+            }
+
             _activeReplayRequestId = requestId;
             _replayParts = null;
             _replayReceived = null;
@@ -131,6 +210,16 @@ internal static class RelayMessageHub
             () => Task.WhenAny(wait.Task, Task.Delay(timeout)));
         if (finished != wait.Task)
         {
+            lock (ReplayLock)
+            {
+                if (ReferenceEquals(_replayWait, wait))
+                {
+                    _replayWait = null;
+                    _replayParts = null;
+                    _replayReceived = null;
+                }
+            }
+
             RelayLog.Warn("等待战斗回放超时.");
             return null;
         }
@@ -166,7 +255,12 @@ internal static class RelayMessageHub
 
     public static void ApplyCachedCursorSync()
     {
-        ZRelayCursorSyncMessage? sync = _latestCursorSync;
+        ZRelayCursorSyncMessage? sync;
+        lock (ReplayLock)
+        {
+            sync = _latestCursorSync;
+        }
+
         if (sync == null || !RunManager.Instance.IsInProgress)
         {
             return;
@@ -232,12 +326,18 @@ internal static class RelayMessageHub
         private static void Postfix(NetClientGameService __instance) => Ensure(__instance);
     }
 
+    [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.Disconnect))]
+    private static class HostProtectDisconnectPatch
+    {
+        private static bool Prefix(NetHostGameService __instance) => !IsProtected(__instance);
+    }
+
     [HarmonyPatch(typeof(NetClientGameService), nameof(NetClientGameService.Disconnect))]
     private static class ClientDisconnectPatch
     {
         private static bool Prefix(NetClientGameService __instance, NetError reason)
         {
-            if (ReferenceEquals(__instance, _protectedService))
+            if (IsProtected(__instance))
             {
                 return false;
             }
@@ -263,47 +363,81 @@ internal static class RelayMessageHub
         NetFullCombatState snapshot = message.Snapshot;
         Callable.From(() =>
         {
-            _clientHealLease ??= SessionCoordinator.Acquire(HoldKind.DesyncHealingHold);
-            try
+            _ = HandleHealSnapshotOnMainThreadAsync(checksumId, snapshot);
+        }).CallDeferred();
+    }
+
+    private static async Task HandleHealSnapshotOnMainThreadAsync(uint checksumId, NetFullCombatState snapshot)
+    {
+        HoldLease lease = SessionCoordinator.Acquire(HoldKind.DesyncHealingHold);
+        lock (ReplayLock)
+        {
+            _clientHealLease?.Dispose();
+            _clientHealLease = lease;
+        }
+
+        try
+        {
+            bool ok = VanillaCombatReconciler.ApplySnapshot(snapshot);
+            if (!ok)
             {
-                bool ok = VanillaCombatReconciler.ApplySnapshot(snapshot);
-                SendHealAck(checksumId, ok);
-                if (!ok)
+                INetGameService? service = CurrentService();
+                if (service != null)
                 {
-                    INetGameService? service = CurrentService();
-                    if (service != null)
-                    {
-                        _ = CombatReplayRebuild.TryRebuildFromLiveCombatAsync(service, snapshot);
-                    }
+                    ok = await CombatReplayRebuild.TryRebuildFromLiveCombatAsync(service, snapshot);
                 }
             }
-            finally
+
+            SendHealAck(checksumId, ok);
+        }
+        finally
+        {
+            lock (ReplayLock)
             {
-                _clientHealLease?.Dispose();
-                _clientHealLease = null;
+                if (ReferenceEquals(_clientHealLease, lease))
+                {
+                    _clientHealLease = null;
+                }
             }
-        }).CallDeferred();
+
+            lease.Dispose();
+        }
     }
 
     private static void OnHealAck(ZRelayHealAckMessage message, ulong senderId)
     {
-        VanillaCombatReconciler.ReleaseHostHealHold();
-        if (message.Success)
+        lock (ReplayLock)
         {
-            ReconnectOverlay.Hide();
-            RelayLog.Info($"客机 {senderId} 已完成校验和原位修复.");
-            return;
+            if (_activeHostHealChecksumId != 0 && message.ChecksumId != _activeHostHealChecksumId)
+            {
+                return;
+            }
+
+            _activeHostHealChecksumId = 0;
         }
 
+        VanillaCombatReconciler.ReleaseHostHealHold();
         ReconnectOverlay.Hide();
-        RelayLog.Warn($"客机 {senderId} 原位修复失败, 将尝试战斗回放重建.");
+        if (message.Success)
+        {
+            RelayLog.Info($"客机 {senderId} 已完成校验和修复.");
+        }
+        else
+        {
+            RelayLog.Warn($"客机 {senderId} 校验和修复失败.");
+        }
     }
 
     private static void OnReplayRequest(ZRelayReplayRequestMessage request, ulong senderId)
     {
+        _ = SendReplayChunksAsync(request.RequestId, senderId);
+    }
+
+    private static async Task SendReplayChunksAsync(uint requestId, ulong senderId)
+    {
         CombatReplay? replay = CombatReplayRebuild.CaptureHostReplay();
         INetGameService? service = CurrentService();
-        if (replay == null || service == null)
+        if (replay?.serializableRun == null || service == null)
         {
             return;
         }
@@ -318,7 +452,7 @@ internal static class RelayMessageHub
             nextActionId = replay.nextActionId,
             nextChecksumId = replay.nextChecksumId,
             nextHookId = replay.nextHookId,
-            serializableRun = replay.serializableRun,
+            serializableRun = RelaySlCheckpoint.CloneSave(replay.serializableRun),
             checksumData = new List<ReplayChecksumData>(),
             events = replay.events.ToList()
         };
@@ -336,21 +470,29 @@ internal static class RelayMessageHub
             Buffer.BlockCopy(bytes, offset, slice, 0, length);
             service.SendMessage(new ZRelayReplayChunkMessage
             {
-                RequestId = request.RequestId,
+                RequestId = requestId,
                 Index = index,
                 Total = total,
                 Bytes = slice
             }, senderId);
+            if ((index + 1) % 16 == 0)
+            {
+                await Task.Yield();
+            }
         }
     }
 
     private static void OnReplayChunk(ZRelayReplayChunkMessage message, ulong _)
     {
-        byte[]? assembled = null;
+        byte[]? assembled;
         TaskCompletionSource<CombatReplay?>? wait;
         lock (ReplayLock)
         {
-            if (message.RequestId != _activeReplayRequestId || message.Total <= 0)
+            if (message.RequestId != _activeReplayRequestId ||
+                message.Total <= 0 ||
+                message.Total > 4096 ||
+                message.Index < 0 ||
+                message.Index >= message.Total)
             {
                 return;
             }
@@ -361,19 +503,28 @@ internal static class RelayMessageHub
                 _replayReceived = new bool[message.Total];
             }
 
-            if (message.Index >= 0 && message.Index < message.Total)
-            {
-                _replayParts[message.Index] = message.Bytes;
-                _replayReceived[message.Index] = true;
-            }
-
+            _replayParts[message.Index] = message.Bytes;
+            _replayReceived[message.Index] = true;
             if (_replayReceived.Any(flag => !flag))
             {
                 return;
             }
 
-            int totalLength = _replayParts.Sum(part => part?.Length ?? 0);
-            assembled = new byte[totalLength];
+            long totalLength = 0;
+            foreach (byte[]? part in _replayParts)
+            {
+                totalLength += part?.Length ?? 0;
+                if (totalLength > StS2Relay.Common.RelayConstants.MaxFramePayloadBytes * 4L)
+                {
+                    _replayParts = null;
+                    _replayReceived = null;
+                    _replayWait?.TrySetResult(null);
+                    _replayWait = null;
+                    return;
+                }
+            }
+
+            assembled = new byte[(int)totalLength];
             int offset = 0;
             foreach (byte[]? part in _replayParts)
             {
@@ -387,6 +538,7 @@ internal static class RelayMessageHub
             _replayParts = null;
             _replayReceived = null;
             wait = _replayWait;
+            _replayWait = null;
         }
 
         try
@@ -450,8 +602,15 @@ internal static class RelayMessageHub
 
     private static void OnCursorSync(ZRelayCursorSyncMessage message, ulong _)
     {
-        _latestCursorSync = message;
-        if (RunManager.Instance.IsInProgress && !CombatReplayRebuild.IsReplaying)
+        lock (ReplayLock)
+        {
+            _latestCursorSync = message;
+        }
+
+        if (RunManager.Instance.IsInProgress &&
+            !CombatReplayRebuild.IsReplaying &&
+            !RelaySlReloader.IsReloading &&
+            !ReloadGuards.IsReloading)
         {
             ApplyCursorSync(message);
         }
@@ -482,7 +641,18 @@ internal static class RelayMessageHub
 
     private static void OnRejoinReady(ZRelayRejoinReadyMessage _, ulong senderId)
     {
-        if (CombatSeatRetainer.ShouldRetain(senderId))
+        if (RelaySlCoordinator.AutoPending)
+        {
+            CombatSeatRetainer.MarkRejoined(senderId);
+            if (!CombatSeatRetainer.HasRetainedPlayers)
+            {
+                RelaySlCoordinator.BeginAutoSlAfterRejoin(senderId);
+            }
+
+            return;
+        }
+
+        if (CombatSeatRetainer.IsRetained(senderId))
         {
             CombatSeatRetainer.Release(senderId);
         }

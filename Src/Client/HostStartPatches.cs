@@ -76,23 +76,12 @@ internal static class HostStartPatches
         Control loadingOverlay,
         NSubmenuStack stack)
     {
-        PlatformType platformType =
-            SteamInitializer.Initialized && !CommandLineHelper.HasArg("fastmp")
-                ? PlatformType.Steam
-                : PlatformType.None;
+        RelaySaveSlots.ConsumePending();
         loadingOverlay.Visible = true;
         try
         {
             NetHostGameService netService = new(PeerVersionInfo.LocalDefault());
-            NetErrorInfo? netErrorInfo = null;
-            if (platformType == PlatformType.Steam)
-            {
-                netErrorInfo = await netService.StartSteamHost(4);
-            }
-            else
-            {
-                netErrorInfo = netService.StartENetHost(33771, 4);
-            }
+            NetErrorInfo? netErrorInfo = await netService.StartSteamHost(4);
 
             if (!netErrorInfo.HasValue)
             {
@@ -169,23 +158,11 @@ internal static class HostStartPatches
         Control loadingOverlay,
         NSubmenuStack stack)
     {
-        PlatformType platformType =
-            SteamInitializer.Initialized && !CommandLineHelper.HasArg("fastmp")
-                ? PlatformType.Steam
-                : PlatformType.None;
         loadingOverlay.Visible = true;
         try
         {
             NetHostGameService netService = new(PeerVersionInfo.LocalDefault());
-            NetErrorInfo? netErrorInfo = null;
-            if (platformType == PlatformType.Steam)
-            {
-                netErrorInfo = await netService.StartSteamHost(4);
-            }
-            else
-            {
-                netErrorInfo = netService.StartENetHost(33771, 4);
-            }
+            NetErrorInfo? netErrorInfo = await netService.StartSteamHost(4);
 
             if (!netErrorInfo.HasValue)
             {

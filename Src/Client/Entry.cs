@@ -9,7 +9,8 @@ public static class Entry
 {
     public const string ModId = "sts2relay";
 
-    public static Logger Logger { get; } = new(ModId, LogType.Generic);
+    private static Logger? _logger;
+    public static Logger Logger => _logger ??= new(ModId, LogType.Generic);
 
     public static void Init()
     {

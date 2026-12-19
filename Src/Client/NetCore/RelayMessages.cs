@@ -14,7 +14,7 @@ internal struct ZRelayHealSnapshotMessage : INetMessage, IPacketSerializable
     public bool ShouldBroadcast => false;
     public NetTransferMode Mode => NetTransferMode.Reliable;
     public LogLevel LogLevel => LogLevel.Info;
-    public bool ShouldBuffer => true;
+    public bool ShouldBuffer => false;
 
     public void Serialize(PacketWriter writer)
     {
@@ -37,7 +37,7 @@ internal struct ZRelayHealAckMessage : INetMessage, IPacketSerializable
     public bool ShouldBroadcast => false;
     public NetTransferMode Mode => NetTransferMode.Reliable;
     public LogLevel LogLevel => LogLevel.Info;
-    public bool ShouldBuffer => true;
+    public bool ShouldBuffer => false;
 
     public void Serialize(PacketWriter writer)
     {
@@ -82,7 +82,7 @@ internal struct ZRelayReplayChunkMessage : INetMessage, IPacketSerializable
     public bool ShouldBroadcast => false;
     public NetTransferMode Mode => NetTransferMode.Reliable;
     public LogLevel LogLevel => LogLevel.Info;
-    public bool ShouldBuffer => true;
+    public bool ShouldBuffer => false;
 
     public ZRelayReplayChunkMessage()
     {
@@ -102,8 +102,8 @@ internal struct ZRelayReplayChunkMessage : INetMessage, IPacketSerializable
         RequestId = reader.ReadUInt();
         Index = reader.ReadInt();
         Total = reader.ReadInt();
-        int length = reader.ReadInt();
-        Bytes = new byte[Math.Max(0, length)];
+        int length = Math.Clamp(reader.ReadInt(), 0, StS2Relay.Common.RelayConstants.MaxFramePayloadBytes);
+        Bytes = new byte[length];
         if (length > 0)
         {
             reader.ReadBytes(Bytes, length);
@@ -169,7 +169,7 @@ internal struct ZRelaySeatMessage : INetMessage, IPacketSerializable
     public bool ShouldBroadcast => true;
     public NetTransferMode Mode => NetTransferMode.Reliable;
     public LogLevel LogLevel => LogLevel.Info;
-    public bool ShouldBuffer => true;
+    public bool ShouldBuffer => false;
 
     public ZRelaySeatMessage()
     {
@@ -230,14 +230,14 @@ internal struct ZRelayCursorSyncMessage : INetMessage, IPacketSerializable
         NextActionId = reader.ReadUInt();
         NextHookId = reader.ReadUInt();
         NextChecksumId = reader.ReadUInt();
-        int choiceCount = Math.Max(0, reader.ReadInt());
+        int choiceCount = Math.Clamp(reader.ReadInt(), 0, 256);
         ChoiceIds = new List<uint>(choiceCount);
         for (int i = 0; i < choiceCount; i++)
         {
             ChoiceIds.Add(reader.ReadUInt());
         }
 
-        int rewardCount = Math.Max(0, reader.ReadInt());
+        int rewardCount = Math.Clamp(reader.ReadInt(), 0, 256);
         NextRewardIds = new List<int>(rewardCount);
         for (int i = 0; i < rewardCount; i++)
         {

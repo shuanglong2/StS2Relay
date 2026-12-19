@@ -20,4 +20,19 @@ public sealed class GameFrameTests
         Assert.True(RelayWire.TryParse(encoded, out RelayPacket packet));
         Assert.Equal(RelayPacketType.GameFrame, packet.Type);
     }
+
+    [Fact]
+    public void SupportsLargeRejoinPayloadOverSixtyKilobytes()
+    {
+        byte[] token = RelayWire.NewToken(RelayConstants.TokenBytes);
+        byte[] large = new byte[120_000];
+        large[0] = 0x5A;
+        large[^1] = 0xA5;
+        GameFrame frame = new(token, 1, 22, 0, 2, 11, large);
+        byte[] encoded = GameFrameWire.Encode(frame);
+        Assert.True(GameFrameWire.TryDecode(encoded, out GameFrame parsed));
+        Assert.Equal(120_000, parsed.Payload.Length);
+        Assert.Equal(0x5A, parsed.Payload[0]);
+        Assert.Equal(0xA5, parsed.Payload[^1]);
+    }
 }

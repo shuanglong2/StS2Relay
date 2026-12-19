@@ -95,9 +95,12 @@ internal static class RelayPatches
     [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.Disconnect))]
     private static class HostDisconnectPatch
     {
-        private static void Prefix()
+        private static void Prefix(NetHostGameService __instance)
         {
-            LanBeacon.Stop();
+            if (!RelayMessageHub.IsProtected(__instance))
+            {
+                LanBeacon.Stop();
+            }
         }
     }
 
@@ -126,7 +129,8 @@ internal static class RelayPatches
             if (RelayConfig.Enabled &&
                 RelayConfig.Mode != LinkMode.Steam &&
                 platformType == PlatformType.None &&
-                playerId == 1)
+                playerId == 1 &&
+                MegaCrit.Sts2.Core.Runs.RunManager.Instance.NetService?.Type != MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Client)
             {
                 __result = RelayConfig.EffectiveNickname;
                 return false;

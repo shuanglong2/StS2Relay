@@ -49,4 +49,18 @@ public sealed class SlotResolverTests
         Assert.Equal(SlotMatchKind.AmbiguousName, match.Kind);
         Assert.Equal(2, match.Options.Count);
     }
+
+    [Fact]
+    public void DuplicateSteamIdsFallBackToUniqueNickname()
+    {
+        SlotCandidate[] slots =
+        [
+            new(1, "Host", "IRONCLAD", true, SteamId: 9001),
+            new(22, "ClientA", "SILENT", false, SteamId: 9001),
+            new(33, "ClientB", "DEFECT", false, SteamId: 9001)
+        ];
+        SlotMatch match = SlotResolver.Resolve(slots, 9001, 0, ["ClientB", "SteamShared"]);
+        Assert.Equal(SlotMatchKind.UniqueName, match.Kind);
+        Assert.Equal(33UL, match.NetId);
+    }
 }

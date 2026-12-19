@@ -179,15 +179,17 @@ internal sealed class SmokePeer : IDisposable
     private UdpClient? _udp;
     private readonly ReliableUdpEngine _reliable = new();
     private readonly byte[] _session;
+    private readonly uint _generation;
     public RelayDataMode Mode { get; private set; }
     public ulong NetId { get; }
 
-    private SmokePeer(int port, TcpClient tcp, byte[] session, ulong netId)
+    private SmokePeer(int port, TcpClient tcp, byte[] session, uint generation, ulong netId)
     {
         _port = port;
         _tcp = tcp;
         _stream = tcp.GetStream();
         _session = session;
+        _generation = generation == 0 ? 1u : generation;
         NetId = netId;
         Mode = RelayDataMode.Tcp;
     }
@@ -203,7 +205,7 @@ internal sealed class SmokePeer : IDisposable
         byte[] bytes = Encoding.UTF8.GetBytes(request.ToJsonString() + "\n");
         await stream.WriteAsync(bytes);
         using StreamReader reader = new(stream, Encoding.UTF8, false, 1024, leaveOpen: true);
-        _ = await reader.ReadLineAsync();
+        JsonObject resumed = JsonNode.Parse(await reader.ReadLineAsync() ?? "{}") as JsonObject ?? new JsonObject();
 
         string tokenText = handshake["sessionToken"]?.ToString() ?? handshake["clientToken"]?.ToString() ?? handshake["hostToken"]!.ToString();
         if (!RelayWire.TryParseToken(tokenText, RelayWire.TokenBytes, out byte[] session) &&
@@ -213,7 +215,10 @@ internal sealed class SmokePeer : IDisposable
         }
 
         ulong netId = host ? 1UL : ulong.Parse(handshake["netId"]?.ToString() ?? handshake["clientId"]?.ToString() ?? "2");
-        SmokePeer peer = new(port, tcp, session, netId);
+        uint generation = resumed["udpGeneration"]?.GetValue<uint>() ??
+            handshake["udpGeneration"]?.GetValue<uint>() ??
+            1u;
+        SmokePeer peer = new(port, tcp, session, generation, netId);
         if (!forceTcp)
         {
             peer._udp = new UdpClient();
@@ -259,11 +264,7 @@ internal sealed class SmokePeer : IDisposable
         if (Mode == RelayDataMode.Udp && _udp != null)
         {
             byte[] hop = reliable ? _reliable.WrapReliable(encoded) : _reliable.WrapUnreliable(encoded);
-            byte[] packet = new byte[RelayWire.HeaderBytes + 1 + hop.Length];
-            RelayWire.WriteMagic(packet);
-            packet[RelayWire.HeaderBytes] = (byte)RelayPacketType.ReliableHop;
-            hop.CopyTo(packet, RelayWire.HeaderBytes + 1);
-            await _udp.SendAsync(packet);
+            await _udp.SendAsync(RelayWire.ReliableHop(_session, _generation, hop));
             return;
         }
 
@@ -284,18 +285,23 @@ internal sealed class SmokePeer : IDisposable
                     RelayWire.HasMagic(packet) &&
                     packet[RelayWire.HeaderBytes] == (byte)RelayPacketType.ReliableHop)
                 {
-                    foreach (byte[] payload in _reliable.Receive(packet.AsSpan(RelayWire.HeaderBytes + 1)))
+                    if (!RelayWire.TryReadReliableHop(
+                            packet.AsSpan(RelayWire.HeaderBytes + 1),
+                            out _,
+                            out _,
+                            out byte[] hopBody))
+                    {
+                        continue;
+                    }
+
+                    foreach (byte[] payload in _reliable.Receive(hopBody))
                     {
                         if (GameFrameWire.TryDecode(payload, out GameFrame frame))
                         {
                             byte[]? ack = _reliable.BuildAck();
                             if (ack != null)
                             {
-                                byte[] wrapped = new byte[RelayWire.HeaderBytes + 1 + ack.Length];
-                                RelayWire.WriteMagic(wrapped);
-                                wrapped[RelayWire.HeaderBytes] = (byte)RelayPacketType.ReliableHop;
-                                ack.CopyTo(wrapped, RelayWire.HeaderBytes + 1);
-                                await _udp.SendAsync(wrapped);
+                                await _udp.SendAsync(RelayWire.ReliableHop(_session, _generation, ack));
                             }
 
                             return frame.Payload;

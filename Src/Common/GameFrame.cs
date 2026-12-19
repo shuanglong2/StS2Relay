@@ -27,17 +27,18 @@ public static class GameFrameWire
 
     public static byte[] Encode(GameFrame frame)
     {
-        if (frame.SessionToken.Length != RelayConstants.TokenBytes)
+        if (frame.SessionToken is not { Length: RelayConstants.TokenBytes })
         {
             throw new ArgumentException("Session token length is invalid.");
         }
 
-        if (frame.Payload.Length > RelayConstants.MaxFramePayloadBytes)
+        byte[] payloadBytes = frame.Payload ?? Array.Empty<byte>();
+        if (payloadBytes.Length > RelayConstants.MaxFramePayloadBytes)
         {
             throw new ArgumentException("Game frame payload is too large.");
         }
 
-        byte[] packet = new byte[HeaderBytes + frame.Payload.Length];
+        byte[] packet = new byte[HeaderBytes + payloadBytes.Length];
         RelayWire.WriteMagic(packet);
         packet[RelayWire.HeaderBytes] = (byte)RelayPacketType.GameFrame;
         int offset = RelayWire.HeaderBytes + 1;
@@ -51,7 +52,7 @@ public static class GameFrameWire
         packet[offset++] = frame.Mode;
         BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(offset, 4), frame.Sequence);
         offset += 4;
-        frame.Payload.CopyTo(packet, offset);
+        payloadBytes.CopyTo(packet, offset);
         return packet;
     }
 
@@ -59,6 +60,7 @@ public static class GameFrameWire
     {
         frame = default;
         if (packet.Length < HeaderBytes ||
+            packet.Length - HeaderBytes > RelayConstants.MaxFramePayloadBytes ||
             !RelayWire.HasMagic(packet) ||
             packet[RelayWire.HeaderBytes] != (byte)RelayPacketType.GameFrame)
         {

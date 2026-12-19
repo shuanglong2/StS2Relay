@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Transport;
@@ -72,17 +73,18 @@ internal sealed class RelayNetHost : NetHost
 
     public override void Update()
     {
-        if (_link == null)
+        RelayLink? link = _link;
+        if (link == null)
         {
             return;
         }
 
-        while (_link.TryDequeueEvent(out System.Text.Json.JsonElement payload))
+        while (link.TryDequeueEvent(out JsonElement payload))
         {
             HandleEvent(payload);
         }
 
-        while (_link.TryDequeueFrame(out GameFrame frame))
+        while (link.TryDequeueFrame(out GameFrame frame))
         {
             NotifyPeerConnected(frame.FromPeerId);
 
@@ -196,69 +198,85 @@ internal sealed class RelayNetHost : NetHost
 
     public override void SendMessageToClient(ulong peerId, byte[] bytes, int length, NetTransferMode mode, int channel = 0)
     {
-        if (_link == null)
+        RelayLink? link = _link;
+        if (link == null)
         {
             return;
         }
 
-        _ = _link.SendFrameAsync(1, peerId, bytes, length, ToKind(mode), channel);
+        _ = link.SendFrameAsync(1, peerId, bytes, length, ToKind(mode), channel);
     }
 
     public override void SendMessageToAll(byte[] bytes, int length, NetTransferMode mode, int channel = 0)
     {
-        if (_link == null)
+        RelayLink? link = _link;
+        if (link == null)
         {
             return;
         }
 
-        _ = _link.SendFrameAsync(1, GameFrame.BroadcastPeerId, bytes, length, ToKind(mode), channel);
+        _ = link.SendFrameAsync(1, GameFrame.BroadcastPeerId, bytes, length, ToKind(mode), channel);
     }
 
-    public override void DisconnectClient(ulong peerId, NetError reason, bool now = false, string? debugReason = null)
+    public override void DisconnectClient(ulong peerId, NetError reason, bool now = false, string? debugReason = null) =>
+        DisconnectClientInternal(peerId, reason, selfInitiated: true);
+
+    private void DisconnectClientInternal(ulong peerId, NetError reason, bool selfInitiated)
     {
         if (_peers.Remove(peerId))
         {
-            _handler.OnPeerDisconnected(peerId, new NetErrorInfo(reason, selfInitiated: true));
+            _handler.OnPeerDisconnected(peerId, new NetErrorInfo(reason, selfInitiated));
         }
     }
 
     public override void SetHostIsClosed(bool isClosed)
     {
-        if (_link == null)
+        RelayLink? link = _link;
+        if (link == null)
         {
             return;
         }
 
-        _ = _link.SendJsonAsync(new JsonObject
+        _ = link.SendJsonAsync(new JsonObject
         {
             ["action"] = "set_started",
-            ["hostToken"] = _link.HostToken,
+            ["hostToken"] = link.HostToken,
             ["started"] = isClosed
         }, CancellationToken.None);
     }
 
     public override void StopHost(NetError reason, bool now = false)
     {
+        bool wasConnected = _connected;
         _connected = false;
-        if (_link != null)
+        _cts?.Cancel();
+        RelayLink? link = _link;
+        _link = null;
+        if (link != null)
         {
-            _ = _link.SendJsonAsync(new JsonObject
-            {
-                ["action"] = "close_room",
-                ["hostToken"] = _link.HostToken,
-                ["roomId"] = _link.RoomId
-            }, CancellationToken.None);
+            JsonObject? close = !string.IsNullOrWhiteSpace(link.HostToken)
+                ? new JsonObject
+                {
+                    ["action"] = "close_room",
+                    ["hostToken"] = link.HostToken,
+                    ["roomId"] = link.RoomId
+                }
+                : null;
+            _ = link.CloseGracefullyAsync(close);
         }
 
-        _ = StopLinkAsync();
-        _handler.OnDisconnected(new NetErrorInfo(reason, selfInitiated: true));
-        RelayNameDirectory.EndSession();
+        if (wasConnected)
+        {
+            RelayNameDirectory.EndSession();
+            _handler.OnDisconnected(new NetErrorInfo(reason, selfInitiated: true));
+        }
+
         LanBeacon.Stop();
     }
 
     public override string? GetRawLobbyIdentifier() => _link?.RoomCode;
 
-    private void HandleEvent(System.Text.Json.JsonElement payload)
+    private void HandleEvent(JsonElement payload)
     {
         string eventName = RelayApi.ReadString(payload, "event");
         switch (eventName)
@@ -266,6 +284,7 @@ internal sealed class RelayNetHost : NetHost
             case "client_joined":
                 if (ulong.TryParse(RelayApi.ReadString(payload, "netId"), out ulong joinedId))
                 {
+                    RelayNameDirectory.Register(joinedId, RelayApi.ReadString(payload, "name"));
                     RelayLog.Info($"主机收到客机就绪: {joinedId}");
                     if (!HandshakeGate.IsHandshaking(_handler, joinedId))
                     {
@@ -281,6 +300,9 @@ internal sealed class RelayNetHost : NetHost
                     RelayApi.ReadInt(payload, "remainingSeconds", 0));
                 break;
             case "roster":
+                ApplyRosterNames(payload);
+                RelayNetworkPause.Reset();
+                break;
             case "resume":
                 RelayNetworkPause.Reset();
                 break;
@@ -288,9 +310,9 @@ internal sealed class RelayNetHost : NetHost
             case "client_expired":
                 if (ulong.TryParse(RelayApi.ReadString(payload, "netId"), out ulong netId))
                 {
-                    if (eventName == "client_dropped" || !CombatSeatRetainer.ShouldRetain(netId))
+                    if (eventName == "client_dropped" || !CombatSeatRetainer.IsRetained(netId))
                     {
-                        DisconnectClient(netId, NetError.Timeout);
+                        DisconnectClientInternal(netId, NetError.Timeout, selfInitiated: false);
                     }
                 }
                 break;
@@ -300,13 +322,31 @@ internal sealed class RelayNetHost : NetHost
         }
     }
 
+    private static void ApplyRosterNames(JsonElement payload)
+    {
+        if (!payload.TryGetProperty("players", out JsonElement players) ||
+            players.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        foreach (JsonElement item in players.EnumerateArray())
+        {
+            if (ulong.TryParse(RelayApi.ReadString(item, "netId"), out ulong id))
+            {
+                RelayNameDirectory.Register(id, RelayApi.ReadString(item, "name"));
+            }
+        }
+    }
+
     private async Task StopLinkAsync()
     {
         _cts?.Cancel();
-        if (_link != null)
+        RelayLink? link = _link;
+        _link = null;
+        if (link != null)
         {
-            await _link.DisposeAsync();
-            _link = null;
+            await link.DisposeAsync();
         }
     }
 

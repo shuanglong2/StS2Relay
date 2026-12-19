@@ -102,8 +102,29 @@ if (File.Exists(clientDll))
                 continue;
             }
 
-            harmony.CreateClassProcessor(type).Patch();
-            patched++;
+            try
+            {
+                harmony.CreateClassProcessor(type).Patch();
+                patched++;
+            }
+            catch (Exception patchError)
+            {
+                Console.WriteLine($"FAIL 补丁 {type.FullName}: {patchError.GetBaseException().Message}");
+                failed++;
+            }
+        }
+
+        MethodInfo? leaveLobby = AccessTools.Method(typeof(Steamworks.SteamMatchmaking), nameof(Steamworks.SteamMatchmaking.LeaveLobby));
+        MethodInfo? connectLobby = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Multiplayer.Transport.Steam.SteamClient), "ConnectToLobby");
+        MethodInfo? isInLobby = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Multiplayer.Transport.Steam.SteamHost), "IsInLobby");
+        if (leaveLobby == null || connectLobby == null || isInLobby == null)
+        {
+            Console.WriteLine("FAIL SteamLobbyRetention 目标方法缺失");
+            failed++;
+        }
+        else
+        {
+            Console.WriteLine("OK   SteamLobbyRetention 目标方法齐全");
         }
 
         Console.WriteLine($"OK   客户端 Harmony 补丁 {patched} 个");

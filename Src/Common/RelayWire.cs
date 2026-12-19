@@ -37,6 +37,7 @@ public static class RelayWire
     public const int TokenBytes = RelayConstants.TokenBytes;
     public const int HostTokenBytes = RelayConstants.HostTokenBytes;
     public const int HeaderBytes = 8;
+    public const int HopPrefixBytes = TokenBytes + 4;
     public const int MaxDatagramBytes = 65507;
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("STS2ROP1");
 
@@ -93,6 +94,11 @@ public static class RelayWire
 
     public static byte[] HostHeartbeat(byte[] roomToken, byte[] hostToken)
     {
+        if (roomToken is not { Length: TokenBytes } || hostToken is not { Length: HostTokenBytes })
+        {
+            throw new ArgumentException("Invalid room or host token length.");
+        }
+
         byte[] packet = new byte[HeaderBytes + 1 + TokenBytes + HostTokenBytes];
         Magic.CopyTo(packet, 0);
         packet[HeaderBytes] = (byte)RelayPacketType.HostHeartbeat;
@@ -106,6 +112,70 @@ public static class RelayWire
         byte[] packet = HostHeartbeat(roomToken, hostToken);
         packet[HeaderBytes] = (byte)RelayPacketType.HostRegister;
         return packet;
+    }
+
+    public static byte[] ReliableHop(byte[] token, uint generation, ReadOnlySpan<byte> hop)
+    {
+        if (token is not { Length: TokenBytes })
+        {
+            throw new ArgumentException("Invalid session token length.");
+        }
+
+        byte[] packet = new byte[HeaderBytes + 1 + HopPrefixBytes + hop.Length];
+        WriteMagic(packet);
+        packet[HeaderBytes] = (byte)RelayPacketType.ReliableHop;
+        token.CopyTo(packet, HeaderBytes + 1);
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(HeaderBytes + 1 + TokenBytes, 4), generation);
+        hop.CopyTo(packet.AsSpan(HeaderBytes + 1 + HopPrefixBytes));
+        return packet;
+    }
+
+    public static bool TryReadReliableHop(
+        ReadOnlySpan<byte> payload,
+        out byte[] token,
+        out uint generation,
+        out byte[] hop)
+    {
+        token = Array.Empty<byte>();
+        generation = 0;
+        hop = Array.Empty<byte>();
+        if (payload.Length >= HopPrefixBytes + 13)
+        {
+            ReadOnlySpan<byte> body = payload[HopPrefixBytes..];
+            if (IsValidHopHeader(body))
+            {
+                token = payload[..TokenBytes].ToArray();
+                generation = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(TokenBytes, 4));
+                hop = body.ToArray();
+                return true;
+            }
+        }
+
+        if (IsValidHopHeader(payload))
+        {
+            hop = payload.ToArray();
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsValidHopHeader(ReadOnlySpan<byte> hop)
+    {
+        if (hop.Length < 13)
+        {
+            return false;
+        }
+
+        byte kind = hop[0];
+        uint seq = BinaryPrimitives.ReadUInt32BigEndian(hop.Slice(1, 4));
+        return kind switch
+        {
+            1 => seq == 0,
+            2 => seq != 0,
+            3 => seq == 0 && hop.Length == 13,
+            _ => false
+        };
     }
 
     public static byte[] HostData(uint clientId, ReadOnlySpan<byte> payload)

@@ -32,9 +32,14 @@ internal static class CombatReplayRebuild
 
     public static Task<bool> TryRebuildFromLiveCombatAsync(INetGameService netService, NetFullCombatState snapshot)
     {
+        if (RunManager.Instance.State == null)
+        {
+            return Task.FromResult(false);
+        }
+
         ClientRejoinResponseMessage synthetic = new()
         {
-            serializableRun = RunManager.Instance.State != null ? RunManager.Instance.ToSave(null) : null!,
+            serializableRun = RunManager.Instance.ToSave(null),
             combatState = snapshot
         };
         return TryRebuildAsync(netService, synthetic);
@@ -53,7 +58,7 @@ internal static class CombatReplayRebuild
                 return true;
             }
 
-            ReconnectOverlay.Show("无法取得战斗回放, 请重新加入房间.");
+            ReconnectOverlay.Hide();
             return false;
         }
 
@@ -61,28 +66,29 @@ internal static class CombatReplayRebuild
         SceneTree? sceneTree = game?.GetTree();
         if (game == null || sceneTree == null)
         {
+            ReconnectOverlay.Hide();
             return false;
         }
 
-        HoldLease sceneLease = SessionCoordinator.Acquire(HoldKind.SceneReloading);
+        using IDisposable guard = ReloadGuards.Enter();
         double previousTimeScale = Engine.TimeScale;
         IsReplaying = true;
         try
         {
             ReconnectOverlay.Show("正在加载战斗初始状态...");
+            ReconnectRunner.HoldVisualSyncForReload();
             netService.SetBufferMessages(true);
-            if (RunManager.Instance.State != null)
-            {
-                using (RelayMessageHub.ProtectService(netService))
-                {
-                    RunManager.Instance.CleanUp(graceful: false);
-                }
-            }
+            ReloadGuards.CleanUpCurrentRunPreservingNetService(game, netService);
 
-            RunState runState = RunState.FromSerializable(replay.serializableRun);
-            LoadRunLobby lobby = CreatePopulatedLoadLobby(netService, replay.serializableRun);
+            SerializableRun workingSave = RelaySlCheckpoint.CloneSave(replay.serializableRun);
+            RunState runState = RunState.FromSerializable(workingSave);
+            LoadRunLobby lobby = CreatePopulatedLoadLobby(netService, workingSave);
             try
             {
+                game.RemoteCursorContainer.Initialize(
+                    lobby.InputSynchronizer,
+                    lobby.Players.Select(player => player.id));
+                game.ReactionContainer.InitializeNetworking(netService);
                 await RunManager.Instance.SetUpSavedMultiplayer(runState, lobby);
             }
             finally
@@ -90,25 +96,20 @@ internal static class CombatReplayRebuild
                 lobby.CleanUp(disconnectSession: false);
             }
 
-            ReloadGuards.AlignNumReloads(replay.serializableRun.NumReloads);
+            ReloadGuards.AlignNumReloads(workingSave.NumReloads);
             RunManager.Instance.CombatStateSynchronizer.IsDisabled = true;
+            if (RunManager.Instance.CombatReplayWriter != null)
+            {
+                RunManager.Instance.CombatReplayWriter.IsEnabled = false;
+            }
 
             await PreloadManager.LoadRunAssets(runState.Players.Select(player => player.Character));
             await PreloadManager.LoadActAssets(runState.Act);
             RunManager.Instance.Launch();
-            netService.SetBufferMessages(true);
             NAudioManager.Instance?.StopMusic();
             NDebugAudioManager.Instance?.StopAll();
             game.RootSceneContainer.SetCurrentScene(NRun.Create(runState));
             await RunManager.Instance.GenerateMap();
-
-            if (RunManager.Instance.RunLobby != null)
-            {
-                game.RemoteCursorContainer.Initialize(
-                    RunManager.Instance.InputSynchronizer,
-                    RunManager.Instance.RunLobby.PlayerIds);
-                game.ReactionContainer.InitializeNetworking(netService);
-            }
 
             RunManager.Instance.ActionQueueSet.FastForwardNextActionId(replay.nextActionId);
             RunManager.Instance.ActionQueueSynchronizer.FastForwardHookId(replay.nextHookId);
@@ -118,8 +119,9 @@ internal static class CombatReplayRebuild
 
             Engine.TimeScale = Math.Max(previousTimeScale, 4.0);
             await RunManager.Instance.LoadIntoLatestMapCoord(
-                AbstractRoom.FromSerializable(replay.serializableRun.PreFinishedRoom, runState));
-            while (RunManager.Instance.ActionExecutor.IsPaused)
+                AbstractRoom.FromSerializable(workingSave.PreFinishedRoom, runState));
+            int pauseGuard = 0;
+            while (RunManager.Instance.ActionExecutor.IsPaused && pauseGuard++ < 300)
             {
                 await sceneTree.ToSignal(sceneTree, SceneTree.SignalName.ProcessFrame);
             }
@@ -143,7 +145,10 @@ internal static class CombatReplayRebuild
                 VanillaCombatReconciler.ApplySnapshot(response.combatState);
             }
 
+            RelayMessageHub.Ensure(netService);
+            ReconnectRunner.RestoreVisualSyncAfterReload(netService);
             RelayMessageHub.ApplyCachedCursorSync();
+            ReloadGuards.ReleaseBufferHold(netService);
             ReconnectOverlay.Hide();
             RelayLog.Info($"战斗回放重建完成, 共执行 {replay.events.Count} 个事件.");
             return true;
@@ -151,23 +156,14 @@ internal static class CombatReplayRebuild
         catch (Exception error)
         {
             RelayLog.Error($"战斗回放重建失败: {error}");
-            ReconnectOverlay.Show("战斗回放重建失败.");
+            ReconnectRunner.RestoreVisualSyncAfterReload(netService);
+            ReconnectOverlay.Hide();
             return false;
         }
         finally
         {
             IsReplaying = false;
             Engine.TimeScale = previousTimeScale;
-            try
-            {
-                RunManager.Instance.CombatStateSynchronizer.IsDisabled = false;
-                netService.SetBufferMessages(false);
-            }
-            catch
-            {
-            }
-
-            sceneLease.Dispose();
         }
     }
 
@@ -243,36 +239,36 @@ internal static class CombatReplayRebuild
         switch (replayEvent.eventType)
         {
             case CombatReplayEventType.GameAction:
-            {
-                while (CombatManager.Instance.EndingPlayerTurnPhaseOne ||
-                       CombatManager.Instance.EndingPlayerTurnPhaseTwo)
                 {
-                    await sceneTree.ToSignal(sceneTree, SceneTree.SignalName.ProcessFrame);
-                }
-
-                Player? player = runState.GetPlayer(replayEvent.playerId!.Value);
-                if (player == null || replayEvent.action == null)
-                {
-                    break;
-                }
-
-                GameAction action = replayEvent.action.ToGameAction(player);
-                if (action.ActionType == GameActionType.CombatPlayPhaseOnly)
-                {
-                    while (CombatManager.Instance.DebugOnlyGetState()?.CurrentSide == CombatSide.Enemy)
+                    while (CombatManager.Instance.EndingPlayerTurnPhaseOne ||
+                           CombatManager.Instance.EndingPlayerTurnPhaseTwo)
                     {
                         await sceneTree.ToSignal(sceneTree, SceneTree.SignalName.ProcessFrame);
                     }
-                }
 
-                RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(action);
-                if (action is EndPlayerTurnAction or ReadyToBeginEnemyTurnAction)
-                {
-                    await RunManager.Instance.ActionExecutor.FinishedExecutingActions();
-                }
+                    Player? player = runState.GetPlayer(replayEvent.playerId!.Value);
+                    if (player == null || replayEvent.action == null)
+                    {
+                        break;
+                    }
 
-                break;
-            }
+                    GameAction action = replayEvent.action.ToGameAction(player);
+                    if (action.ActionType == GameActionType.CombatPlayPhaseOnly)
+                    {
+                        while (CombatManager.Instance.DebugOnlyGetState()?.CurrentSide == CombatSide.Enemy)
+                        {
+                            await sceneTree.ToSignal(sceneTree, SceneTree.SignalName.ProcessFrame);
+                        }
+                    }
+
+                    RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(action);
+                    if (action is EndPlayerTurnAction or ReadyToBeginEnemyTurnAction)
+                    {
+                        await RunManager.Instance.ActionExecutor.FinishedExecutingActions();
+                    }
+
+                    break;
+                }
             case CombatReplayEventType.HookAction:
                 RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(
                     RunManager.Instance.ActionQueueSynchronizer.GetHookActionForId(
@@ -284,19 +280,19 @@ internal static class CombatReplayRebuild
                 RunManager.Instance.ActionQueueSet.ResumeActionWithoutSynchronizing(replayEvent.actionId!.Value);
                 break;
             case CombatReplayEventType.PlayerChoice:
-            {
-                Player? player = runState.GetPlayer(replayEvent.playerId!.Value);
-                if (player == null || replayEvent.choiceId == null || replayEvent.playerChoiceResult == null)
                 {
+                    Player? player = runState.GetPlayer(replayEvent.playerId!.Value);
+                    if (player == null || replayEvent.choiceId == null || replayEvent.playerChoiceResult == null)
+                    {
+                        break;
+                    }
+
+                    RunManager.Instance.PlayerChoiceSynchronizer.ReceiveReplayChoice(
+                        player,
+                        replayEvent.choiceId.Value,
+                        replayEvent.playerChoiceResult.Value);
                     break;
                 }
-
-                RunManager.Instance.PlayerChoiceSynchronizer.ReceiveReplayChoice(
-                    player,
-                    replayEvent.choiceId.Value,
-                    replayEvent.playerChoiceResult.Value);
-                break;
-            }
         }
     }
 

@@ -36,24 +36,47 @@ public static class SlotResolver
 
         if (steamId > 1)
         {
-            SlotCandidate? steam = candidates.FirstOrDefault(slot => slot.SteamId == steamId || slot.NetId == steamId);
-            if (steam != null)
+            List<SlotCandidate> steamMatches = candidates
+                .Where(slot => slot.SteamId == steamId || slot.NetId == steamId)
+                .ToList();
+            if (steamMatches.Count == 1)
             {
-                return new SlotMatch(SlotMatchKind.SteamId, steam.NetId, candidates);
+                return new SlotMatch(SlotMatchKind.SteamId, steamMatches[0].NetId, candidates);
             }
         }
 
         if (deviceId > 1)
         {
-            SlotCandidate? device = candidates.FirstOrDefault(slot => slot.DeviceId == deviceId || slot.NetId == deviceId);
-            if (device != null)
+            List<SlotCandidate> deviceMatches = candidates
+                .Where(slot => slot.DeviceId == deviceId || slot.NetId == deviceId)
+                .ToList();
+            if (deviceMatches.Count == 1)
             {
-                return new SlotMatch(SlotMatchKind.DeviceId, device.NetId, candidates);
+                return new SlotMatch(SlotMatchKind.DeviceId, deviceMatches[0].NetId, candidates);
             }
         }
 
-        HashSet<string> names = new(acceptedNames.Where(name => !string.IsNullOrWhiteSpace(name)), StringComparer.OrdinalIgnoreCase);
-        List<SlotCandidate> named = candidates.Where(slot => names.Contains(slot.Name)).ToList();
+        List<string> orderedNames = acceptedNames
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Select(name => name.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (orderedNames.Count > 0)
+        {
+            string primary = orderedNames[0];
+            List<SlotCandidate> primaryNamed = candidates
+                .Where(slot => string.Equals(slot.Name?.Trim(), primary, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (primaryNamed.Count == 1)
+            {
+                return new SlotMatch(SlotMatchKind.UniqueName, primaryNamed[0].NetId, candidates);
+            }
+        }
+
+        HashSet<string> names = new(orderedNames, StringComparer.OrdinalIgnoreCase);
+        List<SlotCandidate> named = candidates
+            .Where(slot => !string.IsNullOrWhiteSpace(slot.Name) && names.Contains(slot.Name.Trim()))
+            .ToList();
         if (named.Count == 1)
         {
             return new SlotMatch(SlotMatchKind.UniqueName, named[0].NetId, candidates);

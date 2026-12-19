@@ -9,6 +9,7 @@ public sealed class ConflictRulesTests
     [InlineData("DirectConnectIP", true)]
     [InlineData("AutoReconnectMinCore", true)]
     [InlineData("AutoReconnectSomething", true)]
+    [InlineData("Author.AutoReconnect.Entry", true)]
     [InlineData("STS2HostCardAuthority", true)]
     [InlineData("sts2relay", false)]
     [InlineData("BaseLib", false)]

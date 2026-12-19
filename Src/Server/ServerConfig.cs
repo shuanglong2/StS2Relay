@@ -24,8 +24,16 @@ internal static class ServerConfig
 
         if (File.Exists(path))
         {
-            data = JsonSerializer.Deserialize<ServerConfigData>(File.ReadAllText(path))
-                ?? new ServerConfigData();
+            try
+            {
+                data = JsonSerializer.Deserialize<ServerConfigData>(File.ReadAllText(path))
+                    ?? new ServerConfigData();
+            }
+            catch (Exception error)
+            {
+                Console.WriteLine($"读取配置文件失败, 使用默认配置: {error.Message}");
+                data = new ServerConfigData();
+            }
         }
         else
         {
@@ -64,12 +72,24 @@ internal static class ServerConfig
 
     private static void Save(string path, ServerConfigData data)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string temporary = path + ".tmp-" + Guid.NewGuid().ToString("N");
-        File.WriteAllText(
-            temporary,
-            JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temporary, path, overwrite: true);
+        try
+        {
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            string temporary = path + ".tmp-" + Guid.NewGuid().ToString("N");
+            File.WriteAllText(
+                temporary,
+                JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch (Exception error)
+        {
+            Console.WriteLine($"保存配置文件失败: {error.Message}");
+        }
     }
 }
 

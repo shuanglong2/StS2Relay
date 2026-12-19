@@ -50,4 +50,15 @@ public sealed class ImpairmentEngineTests
         Assert.False(engine.IsDisconnected);
         Assert.True(tcpDelay >= TimeSpan.FromMilliseconds(300));
     }
+
+    [Fact]
+    public async Task RateLimitHandlesPacketLargerThanBytesPerSecondWithoutDeadlock()
+    {
+        ImpairmentEngine engine = new(new ImpairmentSettings
+        {
+            RateKilobytesPerSecond = 20
+        });
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(3));
+        await engine.WaitRateAsync(25_000, cts.Token);
+    }
 }

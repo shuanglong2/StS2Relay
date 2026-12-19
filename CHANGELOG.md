@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.4.14
+
+- 全面重构 SL 检查点与重载链路: 对齐原版 `RunSaveManager.SaveRun` 与 `EnterAct` 保存时机, 深拷贝存档避免 `NumReloads` 污染, 补齐客机预完成房间本地奖励合并, 双阶段载入屏障及 `Launch` 消息缓冲保护.
+- 彻底清理场景重载前的旧同步器 (`EventSynchronizer`, `OneOffSynchronizer`, `CombatStateSynchronizer`, `InputSynchronizer`) 与旧 `NRun` 节点, 加固 `NRemoteMouseCursorContainer` 与 `NMultiplayerPlayerIntentHandler` 防空引用/防已释放访问补丁.
+- 修复客机发起 SL 时二次弹窗, 请求号错位, 存档校验失败仍强行执行, 快捷键 `F5` 未挂载到 `NRun._Ready` 以及确认弹窗被已有模态吞掉卡死的问题.
+- 修复 `CombatSeatRetainer` 全局保留误判在线队友, 重连握手 `_connectedPeers` 重复追加, `RoomRewardSync` 误删提前到达的远端选项, `VanillaCombatReconciler` 回滚遗漏 RNG 以及跨幕房间历史计数串幕的问题.
+- 修复 `ReliableUdpEngine` 纯 ACK 往返风暴, `DrainUnackedPayloads` 未清空重传队列导致中继服务端 250ms 无限重发, 超过 60KB 的大体积重连包抛异常, 服务端 `FindRoomByHost` 鉴权旁路, 超时/离房客机永久卡住房间暂停以及 `Gateway` 限速遇到大包死锁的问题.
+
+## 2.4.13
+
+- 修复 SL 误用上一房间历史, 把当前战斗格重载成开局 Neow 的问题. 检查点改为记录当前房间开局, 历史落后于已访问坐标时交回原版重新进房.
+- 修复 SL 后光标和战斗指向未重建, `PeerInputMessage` 持续空引用或访问已释放对象的问题.
+
+## 2.4.12
+
+- 可靠跳带上会话 token 与 UDP 世代号, 旧端口和旧连接的跳会被丢弃, 不再误报无法匹配节点.
+- 心跳不再抢走仍在使用的 UDP 映射; 控制连接断开时重置 UDP 会话. UDP 静默时改走 TCP, 避免重连显示成功后主机出牌到不了客机.
+- 战中热重连若快照和回放都失败, 改为整局重载, 不再报告热替换成功.
+
+## 2.4.11
+
+- 非战斗房间(含 `?` 事件, 商店, 火堆, 战斗结束战利品)有人掉线时全队冻结, 重连后自动回退到房间检查点; 战斗中仍按原流程保活接回.
+- 增加手动 SL: 默认 `F5` 与暂停菜单 `S & L`, 多人局按主机确认, 客机投票后同步重新载入.
+- 修复多次 `cut` 后旧 UDP 端口抢绑定, 可靠跳无法匹配节点并导致重连拖到约 30 秒的问题.
+
+## 2.4.10
+
+- 修复客机在 `?` 事件房热重连后选项无法加载的问题: 旧局清理结束后不再取消新房间的 `Cmd.Wait`, 事件标题和选项可以按原版流程显示.
+
+## 2.4.9
+
+- 按原版 `NRemoteMouseCursorContainer` / `PeerInputSynchronizer` 流程修复重连后光标同步: 保留已有光标与输入状态, 只给仍存在的远端状态补节点, 不再对大厅成员提前 `AddCursor`.
+
 ## 2.4.8
 
 - 修复 Server 与 Gateway 关闭控制台后进程残留, 端口未释放的问题.

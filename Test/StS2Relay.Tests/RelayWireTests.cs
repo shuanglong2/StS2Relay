@@ -49,4 +49,19 @@ public sealed class RelayWireTests
     {
         Assert.False(RelayWire.TryParse([1, 2, 3], out _));
     }
+
+    [Fact]
+    public void ReliableHopRoundTripKeepsTokenGenerationAndBody()
+    {
+        byte[] token = RelayWire.NewToken(RelayWire.TokenBytes);
+        byte[] hop = [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        byte[] packet = RelayWire.ReliableHop(token, 7, hop);
+
+        Assert.True(RelayWire.TryParse(packet, out RelayPacket parsed));
+        Assert.Equal(RelayPacketType.ReliableHop, parsed.Type);
+        Assert.True(RelayWire.TryReadReliableHop(parsed.Payload, out byte[] parsedToken, out uint generation, out byte[] body));
+        Assert.Equal(token, parsedToken);
+        Assert.Equal(7u, generation);
+        Assert.Equal(hop, body);
+    }
 }

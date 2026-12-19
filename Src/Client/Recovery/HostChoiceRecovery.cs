@@ -10,37 +10,47 @@ namespace StS2Relay.Client;
 
 internal static class HostChoiceRecovery
 {
-    private static readonly Queue<(ulong PlayerId, uint ChoiceId, NetPlayerChoiceResult Result)> Recent = new();
-    private const int Capacity = 128;
+    private static readonly object Sync = new();
+    private static readonly Dictionary<(ulong PlayerId, uint ChoiceId), NetPlayerChoiceResult> Cache = new();
+    private static readonly Queue<(ulong PlayerId, uint ChoiceId)> Order = new();
+    private static int _generation;
+    private const int Capacity = 256;
+
+    public static void Clear()
+    {
+        lock (Sync)
+        {
+            _generation++;
+            Cache.Clear();
+            Order.Clear();
+        }
+    }
 
     public static void Remember(ulong playerId, uint choiceId, NetPlayerChoiceResult result)
     {
-        lock (Recent)
+        lock (Sync)
         {
-            Recent.Enqueue((playerId, choiceId, result));
-            while (Recent.Count > Capacity)
+            (ulong, uint) key = (playerId, choiceId);
+            if (!Cache.ContainsKey(key))
             {
-                Recent.Dequeue();
+                Order.Enqueue(key);
+                while (Order.Count > Capacity)
+                {
+                    (ulong, uint) oldest = Order.Dequeue();
+                    Cache.Remove(oldest);
+                }
             }
+
+            Cache[key] = result;
         }
     }
 
     public static bool TryGet(ulong playerId, uint choiceId, out NetPlayerChoiceResult result)
     {
-        lock (Recent)
+        lock (Sync)
         {
-            foreach ((ulong storedPlayer, uint storedChoice, NetPlayerChoiceResult storedResult) in Recent)
-            {
-                if (storedPlayer == playerId && storedChoice == choiceId)
-                {
-                    result = storedResult;
-                    return true;
-                }
-            }
+            return Cache.TryGetValue((playerId, choiceId), out result);
         }
-
-        result = default;
-        return false;
     }
 
     [HarmonyPatch(typeof(PlayerChoiceSynchronizer), nameof(PlayerChoiceSynchronizer.SyncLocalChoice))]
@@ -58,67 +68,106 @@ internal static class HostChoiceRecovery
         private static void Prefix(Player player, uint choiceId)
         {
             ulong playerId = player.NetId;
-            _ = Task.Run(async () =>
+            int generation;
+            lock (Sync)
             {
-                for (int attempt = 0; attempt < 6; attempt++)
-                {
-                    await Task.Delay(2000);
-                    bool waiting = false;
-                    try
-                    {
-                        waiting = IsStillWaiting(playerId, choiceId);
-                        if (waiting)
-                        {
-                            Callable.From(() => Recover(playerId, choiceId)).CallDeferred();
-                        }
-                    }
-                    catch
-                    {
-                    }
+                generation = _generation;
+            }
 
-                    if (!waiting)
-                    {
-                        break;
-                    }
-                }
-            });
+            _ = PollRecoveryAsync(generation, playerId, choiceId);
         }
     }
 
-    private static void Recover(ulong playerId, uint choiceId)
+    private static async Task PollRecoveryAsync(int generation, ulong playerId, uint choiceId)
     {
-        try
+        for (int attempt = 0; attempt < 4; attempt++)
         {
-            if (!IsStillWaiting(playerId, choiceId))
+            await Task.Delay(5000);
+            lock (Sync)
+            {
+                if (generation != _generation)
+                {
+                    return;
+                }
+            }
+
+            TaskCompletionSource<bool> checkTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                Callable.From(() =>
+                {
+                    bool stillWaiting = RecoverOnMainThread(generation, playerId, choiceId);
+                    checkTcs.TrySetResult(stillWaiting);
+                }).CallDeferred();
+            }
+            catch
             {
                 return;
+            }
+
+            Task finished = await Task.WhenAny(checkTcs.Task, Task.Delay(2000));
+            if (finished != checkTcs.Task || !checkTcs.Task.Result)
+            {
+                return;
+            }
+        }
+    }
+
+    private static bool RecoverOnMainThread(int generation, ulong playerId, uint choiceId)
+    {
+        lock (Sync)
+        {
+            if (generation != _generation)
+            {
+                return false;
+            }
+        }
+
+        if (RelaySlReloader.IsReloading || ReloadGuards.IsReloading || !RunManager.Instance.IsInProgress)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!IsStillWaitingOnMainThread(playerId, choiceId))
+            {
+                return false;
             }
 
             Player? player = RunManager.Instance.State?.GetPlayer(playerId);
             if (player == null)
             {
-                return;
+                return false;
             }
 
             if (TryGet(playerId, choiceId, out NetPlayerChoiceResult cached))
             {
                 Apply(player, choiceId, cached);
-                return;
+                return false;
             }
 
             RelayMessageHub.RequestChoice(playerId, choiceId);
+            return true;
         }
         catch (Exception error)
         {
             RelayLog.Warn($"重拉选项失败: {error.Message}");
+            return false;
         }
     }
 
-    private static bool IsStillWaiting(ulong playerId, uint choiceId)
+    private static bool IsStillWaitingOnMainThread(ulong playerId, uint choiceId)
     {
         try
         {
-            foreach (object item in RunManager.Instance.PlayerChoiceSynchronizer._receivedChoices)
+            PlayerChoiceSynchronizer? sync = RunManager.Instance.PlayerChoiceSynchronizer;
+            if (sync == null)
+            {
+                return false;
+            }
+
+            foreach (object item in sync._receivedChoices)
             {
                 ulong sender = AccessTools.Field(item.GetType(), "senderId")?.GetValue(item) is ulong id ? id : 0;
                 uint choice = AccessTools.Field(item.GetType(), "choiceId")?.GetValue(item) is uint value ? value : 0;
@@ -141,7 +190,7 @@ internal static class HostChoiceRecovery
     {
         try
         {
-            if (!IsStillWaiting(player.NetId, choiceId))
+            if (!IsStillWaitingOnMainThread(player.NetId, choiceId))
             {
                 return;
             }

@@ -40,7 +40,7 @@ internal static class EndTurnRecovery
 
             foreach (ulong netId in (RunManager.Instance.RunLobby?.Players.Select(player => player.id) ?? Array.Empty<ulong>()).Distinct())
             {
-                if (!CombatSeatRetainer.ShouldRetain(netId))
+                if (!CombatSeatRetainer.IsRetained(netId))
                 {
                     continue;
                 }
@@ -98,7 +98,7 @@ internal static class EndTurnRecovery
 
     private static async Task WatchAsync(int watchId, Player player, int turnNumber)
     {
-        await Task.Delay(2000);
+        await Task.Delay(3500);
         try
         {
             Callable.From(() => TryRetry(watchId, player, turnNumber)).CallDeferred();
@@ -117,10 +117,14 @@ internal static class EndTurnRecovery
 
         try
         {
-            if (!LocalContext.IsMe(player) ||
+            if (SessionCoordinator.IsHolding ||
+                RelaySlReloader.IsReloading ||
+                ReloadGuards.IsReloading ||
+                !LocalContext.IsMe(player) ||
                 player.NetId != _playerId ||
                 !CombatManager.Instance.IsInProgress ||
                 CombatManager.Instance.EndingPlayerTurnPhaseOne ||
+                RunManager.Instance.ActionExecutor.IsRunning ||
                 RunManager.Instance.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
             {
                 return;

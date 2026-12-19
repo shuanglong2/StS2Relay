@@ -20,11 +20,36 @@ internal static class NetServiceSwapper
                 return false;
             }
 
+            NetClient? previousClient = live.NetClient;
+            IDisposable? previousTracker = AccessTools.Field(typeof(NetClientGameService), "_qualityTracker")
+                ?.GetValue(live) as IDisposable;
+            IDisposable? freshTracker = AccessTools.Field(typeof(NetClientGameService), "_qualityTracker")
+                ?.GetValue(fresh) as IDisposable;
+
             NetClient incoming = fresh.NetClient;
             AccessTools.PropertySetter(typeof(NetClientGameService), nameof(NetClientGameService.NetClient))
                 ?.Invoke(fresh, new object?[] { null });
             AccessTools.PropertySetter(typeof(NetClientGameService), nameof(NetClientGameService.IsConnected))
                 ?.Invoke(fresh, new object?[] { false });
+            freshTracker?.Dispose();
+
+            if (previousClient != null && !ReferenceEquals(previousClient, incoming))
+            {
+                try
+                {
+                    if (previousClient.IsConnected)
+                    {
+                        previousClient.DisconnectFromHost(MegaCrit.Sts2.Core.Entities.Multiplayer.NetError.CancelledJoin, now: true);
+                    }
+                }
+                catch
+                {
+                }
+
+                (previousClient as IDisposable)?.Dispose();
+            }
+
+            previousTracker?.Dispose();
             incoming._handler = live;
             live.Initialize(incoming, fresh.Platform);
             live.IsConnected = true;

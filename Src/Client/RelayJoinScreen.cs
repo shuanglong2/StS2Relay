@@ -181,6 +181,7 @@ internal static class RelayJoinScreen
     {
         foreach (Node child in buttonContainer.GetChildren())
         {
+            buttonContainer.RemoveChild(child);
             child.QueueFree();
         }
     }
@@ -366,13 +367,18 @@ internal static class RelayJoinScreen
             return null;
         }
 
+        if (match.Options.Count == 1)
+        {
+            return match.Options[0].NetId;
+        }
+
         string available = string.Join(
             "\n",
             candidates.Select(slot => $"· {slot.Name} ({slot.Character})"));
         RelayUi.ShowMessage(
             "请认领存档槽位",
             $"当前身份没有唯一匹配的存档槽位. 可选玩家:\n{available}\n请把昵称改成要认领的角色名后再加入.");
-        return match.Options.Count == 1 ? match.Options[0].NetId : null;
+        return null;
     }
 
     private static void RefreshNames(IEnumerable<RelayPlayerInfo> players)

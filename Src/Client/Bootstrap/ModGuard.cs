@@ -48,6 +48,7 @@ internal static class ModGuard
             if (!IsEditorOrDebugBuild() &&
                 !string.IsNullOrWhiteSpace(version) &&
                 !version.Contains(SupportedGameVersion, StringComparison.OrdinalIgnoreCase) &&
+                !version.Contains("0.115.", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(version, "UNKNOWN", StringComparison.OrdinalIgnoreCase))
             {
                 State = GuardState.DisabledBySymbols;
@@ -109,6 +110,11 @@ internal static class ModGuard
         HashSet<string> found = new(StringComparer.OrdinalIgnoreCase);
         foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
         {
+            if (assembly == typeof(ModGuard).Assembly)
+            {
+                continue;
+            }
+
             string name = assembly.GetName().Name ?? string.Empty;
             if (ConflictRules.IsConflictName(name))
             {

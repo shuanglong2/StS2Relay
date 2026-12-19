@@ -1,4 +1,3 @@
-using System.Net.Sockets;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Helpers;
@@ -45,6 +44,15 @@ internal sealed class DirectNetHost : NetHost
 
         if (error != Error.Ok)
         {
+            try
+            {
+                _connection.Destroy();
+            }
+            catch
+            {
+            }
+
+            _connection = null;
             RelayLog.Error($"直连主机启动失败: {error}");
             return new NetErrorInfo(error);
         }
@@ -61,7 +69,7 @@ internal sealed class DirectNetHost : NetHost
         }
 
         RecycleZombies();
-        while (_connection.TryService(out ENetServiceData? output) && output != null)
+        while (_connection != null && _connection.TryService(out ENetServiceData? output) && output != null)
         {
             switch (output.Value.type)
             {
@@ -99,7 +107,10 @@ internal sealed class DirectNetHost : NetHost
         }
     }
 
-    public override void DisconnectClient(ulong peerId, NetError reason, bool now = false, string? debugReason = null)
+    public override void DisconnectClient(ulong peerId, NetError reason, bool now = false, string? debugReason = null) =>
+        DisconnectClientInternal(peerId, reason, now, selfInitiated: true);
+
+    private void DisconnectClientInternal(ulong peerId, NetError reason, bool now, bool selfInitiated)
     {
         ClientConnection? peer = FindById(peerId);
         if (peer == null)
@@ -107,19 +118,27 @@ internal sealed class DirectNetHost : NetHost
             return;
         }
 
-        if (now)
+        try
         {
-            peer.Value.Peer.PeerDisconnectNow();
+            if (now)
+            {
+                peer.Value.Peer.PeerDisconnectNow();
+            }
+            else
+            {
+                ENetPacket packet = ENetPacket.FromDisconnection(new ENetDisconnection { reason = reason });
+                peer.Value.Peer.Send(0, packet.AllBytes, 1);
+                peer.Value.Peer.PeerDisconnectLater();
+            }
         }
-        else
+        catch
         {
-            ENetPacket packet = ENetPacket.FromDisconnection(new ENetDisconnection { reason = reason });
-            peer.Value.Peer.Send(0, packet.AllBytes, 1);
-            peer.Value.Peer.PeerDisconnectLater();
         }
 
         _connectedPeers.Remove(peer.Value);
-        _handler.OnPeerDisconnected(peerId, new NetErrorInfo(reason, selfInitiated: false));
+        _peerSeen.Remove(peer.Value.Peer);
+        _receivedHandshakes.RemoveAll(item => item.Conn.Peer == peer.Value.Peer);
+        _handler.OnPeerDisconnected(peerId, new NetErrorInfo(reason, selfInitiated));
     }
 
     public override void SetHostIsClosed(bool isClosed)
@@ -128,16 +147,31 @@ internal sealed class DirectNetHost : NetHost
 
     public override void StopHost(NetError reason, bool now = false)
     {
+        bool wasConnected = _isConnected;
+        _isConnected = false;
         foreach (ClientConnection peer in _connectedPeers.ToList())
         {
-            DisconnectClient(peer.NetId, reason, now);
+            DisconnectClientInternal(peer.NetId, reason, now, selfInitiated: true);
         }
 
         _connectedPeers.Clear();
-        _connection?.Flush();
-        _connection?.Destroy();
-        _isConnected = false;
-        _handler.OnDisconnected(new NetErrorInfo(reason, selfInitiated: true));
+        _peerSeen.Clear();
+        _receivedHandshakes.Clear();
+        try
+        {
+            _connection?.Flush();
+            _connection?.Destroy();
+        }
+        catch
+        {
+        }
+
+        _connection = null;
+        LanBeacon.Stop();
+        if (wasConnected)
+        {
+            _handler.OnDisconnected(new NetErrorInfo(reason, selfInitiated: true));
+        }
     }
 
     public override string? GetRawLobbyIdentifier() => null;
@@ -149,6 +183,12 @@ internal sealed class DirectNetHost : NetHost
         (ulong ReceivedMsec, ClientConnection Conn)? handshake = null;
         while (handshake == null)
         {
+            if (!_isConnected || (int)peer.GetState() is 0 or 9)
+            {
+                _receivedHandshakes.RemoveAll(item => item.Conn.Peer == peer);
+                return;
+            }
+
             handshake = _receivedHandshakes.FirstOrDefault(item => item.Conn.Peer == peer);
             if (handshake.Value.Conn.Peer == null)
             {
@@ -165,7 +205,24 @@ internal sealed class DirectNetHost : NetHost
         }
 
         _receivedHandshakes.RemoveAll(item => item.Conn.Peer == peer);
+        if (!_isConnected || (int)peer.GetState() is 0 or 9)
+        {
+            return;
+        }
+
         ClientConnection conn = handshake.Value.Conn;
+        if (conn.NetId <= 1)
+        {
+            ENetPacket rejected = ENetPacket.FromHandshakeResponse(new ENetHandshakeResponse
+            {
+                netId = conn.NetId,
+                status = ENetHandshakeStatus.IdCollision
+            });
+            conn.Peer.Send(0, rejected.AllBytes, 1);
+            conn.Peer.PeerDisconnectLater();
+            return;
+        }
+
         ClientConnection? existing = FindById(conn.NetId);
         if (existing != null)
         {
@@ -207,15 +264,21 @@ internal sealed class DirectNetHost : NetHost
         {
             ENetDisconnection disconnection = packet.AsDisconnection();
             _connectedPeers.Remove(conn.Value);
+            _peerSeen.Remove(conn.Value.Peer);
             _handler.OnPeerDisconnected(conn.Value.NetId, new NetErrorInfo(disconnection.reason, selfInitiated: false));
             return;
         }
 
-        _handler.OnPacketReceived(conn.Value.NetId, packet.AsAppMessage(), data.mode, data.channel);
+        if (packet.PacketType == ENetPacketType.ApplicationMessage)
+        {
+            _handler.OnPacketReceived(conn.Value.NetId, packet.AsAppMessage(), data.mode, data.channel);
+        }
     }
 
     private void HandleDisconnect(ENetPacketPeer peer)
     {
+        _receivedHandshakes.RemoveAll(item => item.Conn.Peer == peer);
+        _peerSeen.Remove(peer);
         ClientConnection? conn = FindByPeer(peer);
         if (conn == null)
         {
@@ -237,6 +300,7 @@ internal sealed class DirectNetHost : NetHost
             {
                 peer.Peer.Reset();
                 _connectedPeers.Remove(peer);
+                _peerSeen.Remove(peer.Peer);
                 _handler.OnPeerDisconnected(peer.NetId, new NetErrorInfo(NetError.Timeout, selfInitiated: false));
             }
         }

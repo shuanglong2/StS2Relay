@@ -14,6 +14,8 @@ internal sealed class GatewayServer : IAsyncDisposable
     private readonly UdpClient _udp;
     private readonly SemaphoreSlim _udpSendLock = new(1, 1);
     private CancellationTokenSource? _cts;
+    private DateTime _dropUdpUntilUtc = DateTime.MinValue;
+    private DateTime _lastUdpSweepUtc = DateTime.MinValue;
 
     public GatewayServer(GatewayOptions options, ImpairmentEngine engine)
     {
@@ -98,27 +100,30 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     public async Task DropAllAsync()
     {
-        foreach (TcpSession session in _tcpSessions.Keys)
+        _dropUdpUntilUtc = DateTime.UtcNow.AddMilliseconds(400);
+        foreach (TcpSession session in _tcpSessions.Keys.ToList())
         {
-            session.Dispose();
+            if (_tcpSessions.TryRemove(session, out _))
+            {
+                session.Dispose();
+            }
         }
 
-        foreach (UdpSession session in _udpSessions.Values)
+        foreach (string key in _udpSessions.Keys.ToList())
         {
-            session.Dispose();
+            if (_udpSessions.TryRemove(key, out UdpSession? session))
+            {
+                session.Dispose();
+            }
         }
 
-        _tcpSessions.Clear();
-        _udpSessions.Clear();
         await Task.CompletedTask.ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
     {
-        _cts?.Cancel();
+        RequestStop();
         await DropAllAsync().ConfigureAwait(false);
-        _udpSendLock.Dispose();
-        _cts?.Dispose();
     }
 
     private async Task AcceptTcpLoopAsync(CancellationToken cancellationToken)
@@ -169,15 +174,17 @@ internal sealed class GatewayServer : IAsyncDisposable
             try
             {
                 UdpReceiveResult received = await _udp.ReceiveAsync(cancellationToken).ConfigureAwait(false);
-                if (_engine.IsDisconnected)
+                if (_engine.IsDisconnected || DateTime.UtcNow < _dropUdpUntilUtc)
                 {
                     continue;
                 }
 
                 IPEndPoint clientEndPoint = NormalizeEndPoint(received.RemoteEndPoint);
+                SweepIdleUdpSessions();
                 UdpSession session = _udpSessions.GetOrAdd(
                     clientEndPoint.ToString(),
                     _ => new UdpSession(clientEndPoint, _options, _engine, SendToClientAsync));
+                session.Touch();
                 _ = session.ForwardToServerAsync(received.Buffer, cancellationToken);
             }
             catch (OperationCanceledException)
@@ -204,14 +211,49 @@ internal sealed class GatewayServer : IAsyncDisposable
 
     private async Task SendToClientAsync(byte[] payload, IPEndPoint client, CancellationToken cancellationToken)
     {
-        await _udpSendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _udp.SendAsync(payload, client, cancellationToken).ConfigureAwait(false);
+            await _udpSendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _udp.SendAsync(payload, client, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _udpSendLock.Release();
+            }
         }
-        finally
+        catch (OperationCanceledException)
         {
-            _udpSendLock.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (SocketException)
+        {
+        }
+    }
+
+    private void SweepIdleUdpSessions()
+    {
+        DateTime now = DateTime.UtcNow;
+        if ((now - _lastUdpSweepUtc).TotalSeconds < 5)
+        {
+            return;
+        }
+
+        _lastUdpSweepUtc = now;
+        foreach (KeyValuePair<string, UdpSession> pair in _udpSessions)
+        {
+            if ((now - pair.Value.LastActivityUtc).TotalSeconds < 20)
+            {
+                continue;
+            }
+
+            if (_udpSessions.TryRemove(pair.Key, out UdpSession? stale))
+            {
+                stale.Dispose();
+            }
         }
     }
 
@@ -261,8 +303,9 @@ internal sealed class GatewayServer : IAsyncDisposable
         private readonly TcpClient _client;
         private readonly GatewayOptions _options;
         private readonly ImpairmentEngine _engine;
+        private readonly object _sync = new();
         private TcpClient? _upstream;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         public TcpSession(TcpClient client, GatewayOptions options, ImpairmentEngine engine)
         {
@@ -274,11 +317,26 @@ internal sealed class GatewayServer : IAsyncDisposable
 
         public async Task RunAsync(CancellationToken cancellationToken)
         {
-            _upstream = new TcpClient { NoDelay = true };
-            await _upstream.ConnectAsync(_options.UpstreamHost, _options.UpstreamPort, cancellationToken)
+            using TcpClient upstream = new() { NoDelay = true };
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _upstream = upstream;
+            }
+
+            await upstream.ConnectAsync(_options.UpstreamHost, _options.UpstreamPort, cancellationToken)
                 .ConfigureAwait(false);
+            if (_disposed)
+            {
+                return;
+            }
+
             NetworkStream clientStream = _client.GetStream();
-            NetworkStream upstreamStream = _upstream.GetStream();
+            NetworkStream upstreamStream = upstream.GetStream();
             Task clientToServer = PumpAsync(clientStream, upstreamStream, cancellationToken);
             Task serverToClient = PumpAsync(upstreamStream, clientStream, cancellationToken);
             await Task.WhenAny(clientToServer, serverToClient).ConfigureAwait(false);
@@ -286,14 +344,34 @@ internal sealed class GatewayServer : IAsyncDisposable
 
         public void Dispose()
         {
-            if (_disposed)
+            TcpClient? upstream;
+            lock (_sync)
             {
-                return;
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                upstream = _upstream;
+                _upstream = null;
             }
 
-            _disposed = true;
-            _client.Dispose();
-            _upstream?.Dispose();
+            try
+            {
+                _client.Dispose();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                upstream?.Dispose();
+            }
+            catch
+            {
+            }
         }
 
         private async Task PumpAsync(NetworkStream from, NetworkStream to, CancellationToken cancellationToken)
@@ -333,6 +411,9 @@ internal sealed class GatewayServer : IAsyncDisposable
         private readonly UdpClient _upstream;
         private readonly CancellationTokenSource _cts = new();
         private bool _disposed;
+        public DateTime LastActivityUtc { get; private set; } = DateTime.UtcNow;
+
+        public void Touch() => LastActivityUtc = DateTime.UtcNow;
 
         public UdpSession(
             IPEndPoint client,
@@ -360,19 +441,30 @@ internal sealed class GatewayServer : IAsyncDisposable
 
         public async Task ForwardToServerAsync(byte[] payload, CancellationToken cancellationToken)
         {
-            TimeSpan delay = _engine.NextDelay(allowReorder: true);
-            if (delay > TimeSpan.Zero)
+            try
             {
-                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-            }
+                TimeSpan delay = _engine.NextDelay(allowReorder: true);
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                }
 
-            if (_engine.ShouldDropUdp() || _disposed)
+                if (_engine.ShouldDropUdp() || _disposed)
+                {
+                    return;
+                }
+
+                await _engine.WaitRateAsync(payload.Length, cancellationToken).ConfigureAwait(false);
+                if (_disposed)
+                {
+                    return;
+                }
+
+                await _upstream.SendAsync(payload, cancellationToken).ConfigureAwait(false);
+            }
+            catch
             {
-                return;
             }
-
-            await _engine.WaitRateAsync(payload.Length, cancellationToken).ConfigureAwait(false);
-            await _upstream.SendAsync(payload, cancellationToken).ConfigureAwait(false);
         }
 
         public void Dispose()
@@ -383,9 +475,21 @@ internal sealed class GatewayServer : IAsyncDisposable
             }
 
             _disposed = true;
-            _cts.Cancel();
-            _upstream.Dispose();
-            _cts.Dispose();
+            try
+            {
+                _cts.Cancel();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _upstream.Dispose();
+            }
+            catch
+            {
+            }
         }
 
         private async Task ReceiveFromServerAsync(CancellationToken cancellationToken)
@@ -400,6 +504,7 @@ internal sealed class GatewayServer : IAsyncDisposable
                         continue;
                     }
 
+                    Touch();
                     byte[] payload = received.Buffer;
                     _ = DeliverToClientAsync(payload, cancellationToken);
                 }

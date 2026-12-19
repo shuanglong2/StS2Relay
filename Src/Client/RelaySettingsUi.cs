@@ -262,6 +262,8 @@ internal static class RelaySettingsUi
         };
         save.Connect(BaseButton.SignalName.Pressed, Callable.From(() =>
         {
+            port.Apply();
+            directPort.Apply();
             string hostText = host.Text.Trim();
             string nicknameText = RelayConfig.SanitizeNickname(nickname.Text);
             string normalizedHost = hostText;
@@ -310,6 +312,7 @@ internal static class RelaySettingsUi
         SpinBox portInput,
         Label error)
     {
+        portInput.Apply();
         if (!RelayConfig.TryNormalizeEndpoint(
                 hostInput.Text,
                 (int)portInput.Value,
@@ -331,15 +334,21 @@ internal static class RelaySettingsUi
                 host,
                 port,
                 CancellationToken.None);
-            status.Text = result.Message;
-            status.Modulate = result.TcpReachable && result.UdpReachable
-                ? new Color(0.55f, 1f, 0.55f)
-                : new Color(1f, 0.55f, 0.45f);
+            if (GodotObject.IsInstanceValid(status))
+            {
+                status.Text = result.Message;
+                status.Modulate = result.TcpReachable && result.UdpReachable
+                    ? new Color(0.55f, 1f, 0.55f)
+                    : new Color(1f, 0.55f, 0.45f);
+            }
         }
         catch (Exception exception)
         {
-            status.Text = RelayApi.DescribeConnectionError(exception, host, port);
-            status.Modulate = new Color(1f, 0.55f, 0.45f);
+            if (GodotObject.IsInstanceValid(status))
+            {
+                status.Text = RelayApi.DescribeConnectionError(exception, host, port);
+                status.Modulate = new Color(1f, 0.55f, 0.45f);
+            }
         }
         finally
         {
