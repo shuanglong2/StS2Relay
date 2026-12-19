@@ -53,6 +53,7 @@ internal sealed class RelayNetHost : NetHost
 
             _link = new RelayLink(RelayConfig.ServerHost, RelayConfig.ServerPort);
             await _link.ConnectAndRequestAsync(create, CancellationToken.None).ConfigureAwait(false);
+            RelayLobbyIdentity.Remember(_link.RoomId, _link.RoomCode);
             _cts = new CancellationTokenSource();
             _connected = true;
             RelayNameDirectory.BeginSession(1, RelayConfig.EffectiveNickname);

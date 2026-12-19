@@ -71,6 +71,20 @@ jobs:
             -p:StageLocalPublish=false \
             -o artifacts/server/linux-x64
 
+      - name: Publish gateway
+        run: |
+          set -euo pipefail
+          dotnet publish Src/Gateway/StS2Relay.Gateway.csproj -c Release -r win-x64 --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:EnableCompressionInSingleFile=true \
+            -o artifacts/gateway/windows-x64
+          dotnet publish Src/Gateway/StS2Relay.Gateway.csproj -c Release -r linux-x64 --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:EnableCompressionInSingleFile=true \
+            -o artifacts/gateway/linux-x64
+
       - name: Stage client
         run: |
           set -euo pipefail

@@ -24,7 +24,11 @@ internal sealed record RelayRoomInfo(
     int MaxPlayers,
     bool Joinable,
     IReadOnlyList<RelayPlayerInfo> Players,
-    IReadOnlyList<RelaySavedSlot> SavedSlots);
+    IReadOnlyList<RelaySavedSlot> SavedSlots,
+    string RoomCode = "",
+    bool Started = false,
+    bool Reconnectable = false,
+    bool Paused = false);
 
 internal sealed record RelayConnectionTestResult(
     bool TcpReachable,
@@ -48,7 +52,7 @@ internal static class RelayRoomCatalog
             RoomsByDisplayId.Clear();
             foreach (RelayRoomInfo room in rooms)
             {
-                if (!room.Joinable || room.Players.Count >= room.MaxPlayers)
+                if (!IsListable(room))
                 {
                     continue;
                 }
@@ -57,12 +61,25 @@ internal static class RelayRoomCatalog
                 RoomsById[room.RoomId] = room;
                 ulong displayId = MakeDisplayId(room.RoomId);
                 RoomsByDisplayId[displayId] = room;
+                string prefix = room.Started || room.Reconnectable
+                    ? "对局中 · 可重连 · "
+                    : room.SavedSlots.Count > 0 ? "存档 · " : string.Empty;
                 DisplayNames[displayId] =
-                    $"{(room.SavedSlots.Count > 0 ? "存档 · " : string.Empty)}{room.HostName} · {room.RoomName} · {room.PlayerCount}/{room.MaxPlayers}";
+                    $"{prefix}{room.HostName} · {room.RoomName} · {room.PlayerCount}/{room.MaxPlayers}";
                 ApplyRosterUnsafe(room.Players);
             }
         }
         return result;
+    }
+
+    public static bool IsListable(RelayRoomInfo room)
+    {
+        if (room.Started || room.Reconnectable)
+        {
+            return room.Joinable || room.Reconnectable;
+        }
+
+        return room.Joinable && room.Players.Count < room.MaxPlayers;
     }
 
     public static bool TryGetRoom(ulong displayId, out RelayRoomInfo room)
@@ -200,7 +217,7 @@ internal static class RelayApi
                 host,
                 port,
                 cancellationToken);
-            roomCount = rooms.Count;
+            roomCount = rooms.Count(RelayRoomCatalog.IsListable);
         }
         catch (Exception error)
         {
@@ -294,7 +311,11 @@ internal static class RelayApi
             ReadInt(item, "maxPlayers", 4),
             ReadBool(item, "joinable"),
             players,
-            savedSlots);
+            savedSlots,
+            ReadString(item, "roomCode"),
+            ReadBool(item, "started"),
+            ReadBool(item, "reconnectable"),
+            ReadBool(item, "paused"));
     }
 
     public static string DescribeConnectionError(Exception error, string host, int port)

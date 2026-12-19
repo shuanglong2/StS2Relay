@@ -38,11 +38,13 @@ internal sealed class RelayNetClient : NetClient
                 ["action"] = "join_room",
                 ["protocol"] = RelayConstants.ProtocolVersion,
                 ["roomId"] = _room.RoomId,
+                ["roomCode"] = _room.RoomCode,
                 ["nickname"] = _nickname,
                 ["netId"] = _netId.ToString()
             };
             _link = new RelayLink(RelayConfig.ServerHost, RelayConfig.ServerPort);
             await _link.ConnectAndRequestAsync(join, cancelToken);
+            RelayLobbyIdentity.Remember(_link.RoomId, _link.RoomCode);
             _connected = true;
             RelayNameDirectory.BeginSession(_netId, _nickname);
             _handler.OnConnectedToHost();

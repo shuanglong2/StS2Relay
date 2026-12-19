@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Godot;
 using HarmonyLib;
 using StS2Relay.Common;
@@ -239,17 +238,6 @@ internal static class RelayJoinScreen
             return;
         }
 
-        ReconnectTicket? ticket = ReconnectTicketStore.Load();
-        if (ticket != null)
-        {
-            NJoinFriendButton reconnect = NJoinFriendButton.Create(1);
-            buttonContainer.AddChild(reconnect);
-            RelayNameDirectory.Register(1, "检测到中断的对局, 一键重连");
-            reconnect.Connect(
-                NClickableControl.SignalName.Released,
-                Callable.From<NButton>(_ => BeginTicketReconnect(screen, ticket)));
-        }
-
         foreach (RelayRoomInfo room in rooms)
         {
             if (!RelayRoomCatalog.TryGetDisplayId(room.RoomId, out ulong displayId))
@@ -269,20 +257,6 @@ internal static class RelayJoinScreen
             noRooms,
             buttonContainer,
             rooms.Count == 0 ? emptyText : "房间列表无法显示");
-    }
-
-    private static void BeginTicketReconnect(NJoinFriendScreen screen, ReconnectTicket ticket)
-    {
-        RelayRoomInfo room = new(
-            ticket.RoomId,
-            ticket.Nickname + "的房间",
-            ticket.Nickname,
-            1,
-            4,
-            true,
-            Array.Empty<RelayPlayerInfo>(),
-            Array.Empty<RelaySavedSlot>());
-        BeginJoin(screen, room);
     }
 
     private static void BeginJoin(NJoinFriendScreen screen, RelayRoomInfo room)

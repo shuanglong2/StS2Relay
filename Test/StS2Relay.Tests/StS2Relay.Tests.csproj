@@ -16,5 +16,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\Src\Common\StS2Relay.Common.csproj" />
+    <ProjectReference Include="..\..\Src\Gateway\StS2Relay.Gateway.csproj" />
   </ItemGroup>
 </Project>

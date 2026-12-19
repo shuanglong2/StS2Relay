@@ -375,6 +375,21 @@ internal static class ReconnectRunner
         {
         }
 
+        if (RelayConfig.Mode == LinkMode.Relay)
+        {
+            if (!string.IsNullOrWhiteSpace(RelayLobbyIdentity.RoomId))
+            {
+                roomId = RelayLobbyIdentity.RoomId;
+            }
+
+            roomCode = RelayLobbyIdentity.RoomCode;
+            if (string.IsNullOrWhiteSpace(roomCode) &&
+                roomId.Length == RelayConstants.RoomCodeLength)
+            {
+                roomCode = roomId;
+            }
+        }
+
         return new ReconnectTicket
         {
             Mode = RelayConfig.Mode.ToString(),
@@ -400,7 +415,10 @@ internal static class ReconnectRunner
                 4,
                 true,
                 Array.Empty<RelayPlayerInfo>(),
-                Array.Empty<RelaySavedSlot>());
+                Array.Empty<RelaySavedSlot>(),
+                ticket.RoomCode,
+                true,
+                true);
             return new RelayClientInitializer(room, ticket.NetId, ticket.Nickname);
         }
 

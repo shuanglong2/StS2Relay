@@ -556,6 +556,11 @@ internal sealed class RelayServer
             ["netId"] = client.NetId.ToString(),
             ["capabilities"] = new JsonArray("udp", "tcp", "multicast")
         }, cancellationToken);
+        lock (_gate)
+        {
+            RecalculatePauseLocked(room);
+        }
+
         await BroadcastRosterAsync(room, cancellationToken);
         return client;
     }
@@ -1216,9 +1221,10 @@ internal sealed class RelayServer
 
     private JsonObject DescribeRoom(Room room)
     {
-        bool joinable = !room.Paused &&
-            room.Host.Control != null &&
-            (room.Started ? room.SavedSlots.Count > 0 || room.Clients.Count < room.MaxPlayers : room.Clients.Count + 1 < room.MaxPlayers);
+        bool hostAlive = room.Host.Control != null;
+        bool reconnectable = room.Started && hostAlive;
+        bool joinable = hostAlive &&
+            (reconnectable || room.Clients.Count + 1 < room.MaxPlayers);
         return new JsonObject
         {
             ["roomId"] = room.RoomId,
@@ -1229,7 +1235,8 @@ internal sealed class RelayServer
             ["maxPlayers"] = room.MaxPlayers,
             ["joinable"] = joinable,
             ["started"] = room.Started,
-            ["reconnectable"] = room.Started,
+            ["reconnectable"] = reconnectable,
+            ["paused"] = room.Paused,
             ["players"] = BuildRosterLocked(room),
             ["savedSlots"] = new JsonArray(room.SavedSlots.Select(slot => (JsonNode)new JsonObject
             {
@@ -1274,6 +1281,11 @@ internal sealed class RelayServer
         }
 
         string code = ReadString(request, "roomCode");
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            code = roomId;
+        }
+
         if (!string.IsNullOrWhiteSpace(code) && _rooms.TryGetByCode(code, out Room? byCode))
         {
             return byCode;

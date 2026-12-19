@@ -9,6 +9,7 @@ $script:OriginDebugDll = Join-Path $script:OriginDir ".godot\mono\temp\bin\Debug
 $script:GodotExeName = "Godot_v4.5.1-stable_mono_win64.exe"
 $script:GodotConsoleExeName = "Godot_v4.5.1-stable_mono_win64_console.exe"
 $script:ServerPort = 39000
+$script:GatewayPort = 39010
 $script:DotnetInstall = Join-Path ${env:ProgramFiles} "dotnet"
 
 function Write-Live([string]$Message)
@@ -84,6 +85,16 @@ function Get-PublishClientDir
 function Get-PublishServerExe
 {
     return Join-Path $script:RepoRoot "Publish\server\windows-x64\StS2Relay.Server.exe"
+}
+
+function Get-GatewayExe
+{
+    return Join-Path $script:LiveRoot "gateway\StS2Relay.Gateway.exe"
+}
+
+function Get-PublishGatewayExe
+{
+    return Join-Path $script:RepoRoot "Publish\gateway\windows-x64\StS2Relay.Gateway.exe"
 }
 
 function Get-OriginLiveProcess([string]$ExePath)
