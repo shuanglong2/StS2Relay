@@ -7,6 +7,7 @@ using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace StS2Relay.Client;
@@ -107,6 +108,17 @@ internal static class ReloadGuards
         {
         }
 
+        // NMapScreen.Instance 依赖当前 NRun. 必须在摘掉旧场景前取消 MapChanged 订阅,
+        // 否则 QueueFree 后 Instance 变空, RunManager.CleanUp 无法退订, 随后 GenerateMap
+        // 会打到已释放的旧地图节点并抛 ObjectDisposedException.
+        try
+        {
+            NMapScreen.Instance?.CleanUp();
+        }
+        catch
+        {
+        }
+
         try
         {
             if (game.CurrentRunNode is { } oldRun && GodotObject.IsInstanceValid(oldRun))
@@ -150,6 +162,17 @@ internal static class ReloadGuards
         }
 
         DisposeIfNeeded(merchantSync);
+    }
+
+    public static async Task WaitForFreedRunAsync()
+    {
+        SceneTree? tree = NGame.Instance?.GetTree();
+        if (tree == null)
+        {
+            return;
+        }
+
+        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
     }
 
     private static void DisposeIfNeeded(object? target)
@@ -233,6 +256,17 @@ internal static class ReloadGuards
     private static class HandReloadPatch
     {
         private static bool Prefix() => !IsReloading;
+    }
+
+    [HarmonyPatch(typeof(NMapScreen), "OnMapChanged")]
+    private static class MapChangedDisposedGuardPatch
+    {
+        private static bool Prefix(NMapScreen __instance)
+        {
+            return GodotObject.IsInstanceValid(__instance) &&
+                !__instance.IsQueuedForDeletion() &&
+                __instance.IsInsideTree();
+        }
     }
 
     [HarmonyPatch(typeof(Cmd), "WaitInternal")]

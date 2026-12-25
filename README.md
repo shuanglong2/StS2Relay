@@ -26,6 +26,10 @@ Linux 服务端从 GitHub Actions 的 `StS2Relay-linux-server` 产物获取.
 4. 勾选“开启联机优化”, 选择通道. 中继模式填写服务器公网 IP/域名与端口, 先点“测试连接”, 确认 TCP 与 UDP 都成功后保存.
 5. 重启游戏, 使 Steam 初始化兼容和网络显示名补丁完整生效. 装了 BaseLib 时, 主菜单的模组设置里也会有同一页.
 
+## 2.4.15
+
+- 修复战斗结束战利品阶段客机掉线重连时, 旧地图界面残留订阅导致接回失败并显示“内部错误”的问题.
+
 ## 2.4.14
 
 - 全面重构 SL 检查点, 双阶段载入屏障, 旧同步器清理与消息缓冲保护, 解决 SL 串房间, 光标与意图节点异常及投票/确认卡死问题.
@@ -117,15 +121,18 @@ Linux 服务端从 GitHub Actions 的 `StS2Relay-linux-server` 产物获取.
 
 ## 本机双开测试
 
-Windows 下可在 `Scripts` 里依次运行:
+Windows 下可直接运行 `Scripts/Start_Live.bat`. 它会先停掉旧的 Origin 双开进程, 再按 Server, Gateway, Host, Client 逐一打开独立窗口. 四个终端标题分别是 `Server`, `Gateway`, `Host`, `Client`. 两个游戏窗口标题分别带 `[Host]` 和 `[Client]`. 主机连 `127.0.0.1:39000`, 客机经网关连 `127.0.0.1:39010`.
+
+也可以继续单独运行:
 
 1. `Start_Server.bat`
-2. `Start_Host.bat`
-3. `Start_Client.bat`
+2. `Start_Gateway.bat`
+3. `Start_Host.bat`
+4. `Start_Client.bat`
 
-它们会准备 `Build/origin-live` 下的 Origin Debug 双开环境. 主机和客机使用隔离存档, 并连到本机 `127.0.0.1:39000`. 启动后对应终端会持续显示该进程日志. 启动前需要已经有 Origin Debug 的 `sts2.dll`, 以及 `Publish` 里的客户端模组和服务端产物.
+它们会准备 `Build/origin-live` 下的 Origin Debug 双开环境. 主机和客机使用隔离存档. 启动后对应终端会持续显示该进程日志. 启动前需要已经有 Origin Debug 的 `sts2.dll`, 以及 `Publish` 里的客户端模组, 服务端和网关产物.
 
-测弱网时再运行 `Start_Gateway.bat`. 网关默认监听 `127.0.0.1:39010`, 转发到 `127.0.0.1:39000`. 把客机中继端口改成 `39010`, 主机仍连 `39000`. 网关窗口里可输入 `loss`, `delay`, `jitter`, `rate`, `reorder`, `cut`, `down`, `up`, `reset`.
+网关窗口里可输入 `loss`, `delay`, `jitter`, `rate`, `reorder`, `cut`, `down`, `up`, `reset`. 如果只开服务端、不开网关, 客机会直连 `39000`.
 
 ## 启动服务器
 

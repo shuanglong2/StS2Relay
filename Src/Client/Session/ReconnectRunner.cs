@@ -87,6 +87,7 @@ internal static class ReconnectRunner
                 HoldVisualSyncForReload();
                 netService.SetBufferMessages(true);
                 ReloadGuards.CleanUpCurrentRunPreservingNetService(game, netService);
+                await ReloadGuards.WaitForFreedRunAsync();
 
                 SerializableRun workingSave = RelaySlCheckpoint.CloneSave(response.serializableRun);
                 RunState runState = RunState.FromSerializable(workingSave);

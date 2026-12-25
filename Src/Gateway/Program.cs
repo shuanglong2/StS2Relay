@@ -14,7 +14,7 @@ internal static class Program
     public static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
-        Console.Title = "杀戮尖塔 2 联机弱网网关";
+        Console.Title = ReadConsoleTitle("杀戮尖塔 2 联机弱网网关");
 
         GatewayOptions options;
         try
@@ -247,5 +247,11 @@ internal static class Program
     private static void PrintUsage()
     {
         Console.WriteLine("用法: StS2Relay.Gateway [--listen 39010] [--upstream 127.0.0.1:39000] [--loss 0] [--delay 0] [--jitter 0] [--rate 0] [--reorder 0]");
+    }
+
+    private static string ReadConsoleTitle(string fallback)
+    {
+        string? title = Environment.GetEnvironmentVariable("STS2RELAY_CONSOLE_TITLE");
+        return string.IsNullOrWhiteSpace(title) ? fallback : title.Trim();
     }
 }

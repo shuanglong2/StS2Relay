@@ -1,5 +1,7 @@
 ﻿$ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "_OriginLive.ps1")
+Set-LiveConsoleTitle "Server"
+$env:STS2RELAY_CONSOLE_TITLE = "Server"
 Ensure-OriginLive
 
 $existing = Get-OriginLiveProcess (Get-ServerExe)

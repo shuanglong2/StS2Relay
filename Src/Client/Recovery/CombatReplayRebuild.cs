@@ -79,6 +79,7 @@ internal static class CombatReplayRebuild
             ReconnectRunner.HoldVisualSyncForReload();
             netService.SetBufferMessages(true);
             ReloadGuards.CleanUpCurrentRunPreservingNetService(game, netService);
+            await ReloadGuards.WaitForFreedRunAsync();
 
             SerializableRun workingSave = RelaySlCheckpoint.CloneSave(replay.serializableRun);
             RunState runState = RunState.FromSerializable(workingSave);

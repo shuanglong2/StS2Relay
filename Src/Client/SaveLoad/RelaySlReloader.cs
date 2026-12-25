@@ -53,6 +53,7 @@ internal static class RelaySlReloader
 
                 ReloadGuards.CleanUpCurrentRunPreservingNetService(game, netService);
                 cleanedUp = true;
+                await ReloadGuards.WaitForFreedRunAsync();
 
                 RunState runState = RunState.FromSerializable(workingSave);
                 LoadRunLobby lobby = CombatReplayRebuild.CreatePopulatedLoadLobby(netService, workingSave);

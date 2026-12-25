@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.15
+
+- 修复战斗结束战利品阶段客机掉线重连时, 旧地图界面未取消 `MapChanged` 订阅, `GenerateMap` 访问已释放节点并弹出“内部错误”的问题.
+
 ## 2.4.14
 
 - 全面重构 SL 检查点与重载链路: 对齐原版 `RunSaveManager.SaveRun` 与 `EnterAct` 保存时机, 深拷贝存档避免 `NumReloads` 污染, 补齐客机预完成房间本地奖励合并, 双阶段载入屏障及 `Launch` 消息缓冲保护.
