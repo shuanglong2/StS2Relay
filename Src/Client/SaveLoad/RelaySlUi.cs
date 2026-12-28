@@ -15,11 +15,40 @@ internal static partial class RelaySlUi
     private const string ButtonName = "Sts2RelaySlButton";
     private const string ConfirmLayerName = "Sts2RelaySlConfirmLayer";
 
+    private static TaskCompletionSource<bool>? _confirm;
+    private static int _confirmGeneration;
+
     public static async Task<bool> ConfirmAsync(string title, string body)
     {
+        int generation = Interlocked.Increment(ref _confirmGeneration);
         TaskCompletionSource<bool> done = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Callable.From(() => ShowConfirmNow(title, body, done)).CallDeferred();
+        _confirm = done;
+        Callable.From(() => ShowConfirmNow(generation, title, body, done)).CallDeferred();
         return await done.Task;
+    }
+
+    public static void DismissConfirm(bool approved)
+    {
+        Interlocked.Increment(ref _confirmGeneration);
+        TaskCompletionSource<bool>? pending = _confirm;
+        _confirm = null;
+        pending?.TrySetResult(approved);
+        Callable.From(CloseConfirmLayer).CallDeferred();
+    }
+
+    private static void CloseConfirmLayer()
+    {
+        try
+        {
+            if (NGame.Instance?.FindChild(ConfirmLayerName, recursive: true, owned: false) is { } existing &&
+                GodotObject.IsInstanceValid(existing))
+            {
+                existing.QueueFree();
+            }
+        }
+        catch
+        {
+        }
     }
 
     public static void ShowMessage(string title, string body) => RelayUi.ShowMessage(title, body);
@@ -31,10 +60,16 @@ internal static partial class RelaySlUi
         RunManager.Instance.State is { IsGameOver: false } &&
         RunManager.Instance.NetService?.Type is NetGameType.Host or NetGameType.Client;
 
-    private static void ShowConfirmNow(string title, string body, TaskCompletionSource<bool> done)
+    private static void ShowConfirmNow(int generation, string title, string body, TaskCompletionSource<bool> done)
     {
         try
         {
+            if (generation != Volatile.Read(ref _confirmGeneration) || done.Task.IsCompleted)
+            {
+                done.TrySetResult(false);
+                return;
+            }
+
             NGame? game = NGame.Instance;
             if (game == null || !GodotObject.IsInstanceValid(game))
             {

@@ -549,7 +549,14 @@ internal static class RelaySlCoordinator
 
         foreach (ulong playerId in activePeers)
         {
-            host.SendMessage(new ZRelaySlExecuteMessage { RequestId = requestId }, playerId);
+            host.SendMessage(
+                new ZRelaySlExecuteMessage
+                {
+                    RequestId = requestId,
+                    RoomIndex = RunManager.Instance.State?.CurrentRoom?.Id ?? -1,
+                    NextRoomId = RunManager.Instance.State?.NextRoomId ?? -1
+                },
+                playerId);
         }
 
         await RelaySlReloader.ReloadAsync(save, requestId, activePeers);
@@ -688,7 +695,18 @@ internal static class RelaySlCoordinator
             string body = message.InitiatorPlayerId == 0
                 ? "主机请求重新载入当前存档, 是否同意?"
                 : "有玩家请求重新载入当前存档, 是否同意?";
-            approved = await RelaySlUi.ConfirmAsync("快速 SL", body);
+            Task<bool> answer = RelaySlUi.ConfirmAsync("快速 SL", body);
+            Task finished = await Task.WhenAny(answer, Task.Delay(VoteTimeout));
+            if (finished != answer)
+            {
+                RelaySlUi.DismissConfirm(false);
+                approved = false;
+                RelayLog.Warn("SL 确认超时, 已关闭请求框.");
+            }
+            else
+            {
+                approved = await answer;
+            }
         }
 
         if (approved)
@@ -829,6 +847,12 @@ internal static class RelaySlCoordinator
             return;
         }
 
+        if (message.RoomIndex >= 0)
+        {
+            RoomLocationAlign.RememberHostLocation(message.RoomIndex, message.NextRoomId);
+        }
+
+        RelaySlUi.DismissConfirm(false);
         ReconnectOverlay.Hide();
         _ = ReloadWithoutWaitAsync(save, message.RequestId);
     }
@@ -911,12 +935,13 @@ internal static class RelaySlCoordinator
             }
         }
 
+        RelaySlUi.DismissConfirm(false);
+        ReconnectOverlay.Hide();
         if (!matched)
         {
             return;
         }
 
-        ReconnectOverlay.Hide();
         RelaySlUi.ShowMessage("快速 SL", message.Reason == RelaySlCancelReason.Timeout ? "本次 SL 已超时取消." : "本次 SL 已取消.");
     }
 

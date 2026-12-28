@@ -3,8 +3,10 @@ using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer;
@@ -55,6 +57,7 @@ internal static class ReconnectRunner
     private static readonly FieldInfo? IntentTargetingField =
         AccessTools.Field(typeof(NMultiplayerPlayerIntentHandler), "_targetingIndicator");
     private static int _holdVisualSync;
+    private static int _menuRejoin;
 
     public static async Task<bool> LoadRejoinAsync(
         INetGameService netService,
@@ -62,13 +65,20 @@ internal static class ReconnectRunner
         bool allowCombatReplay = true)
     {
         RelayMessageHub.Ensure(netService);
+        RoomLocationAlign.Capture();
         if (allowCombatReplay && response.combatState != null)
         {
             bool rebuilt = await CombatReplayRebuild.TryRebuildAsync(netService, response);
             if (rebuilt)
             {
-                ReconnectTicketStore.Clear();
+                SaveTicket();
                 RelayMessageHub.SendRejoinReady(netService);
+                if (CombatManager.Instance.IsInProgress && NGame.Instance?.GetTree() is SceneTree replayTree)
+                {
+                    await CombatReplayRebuild.WaitUntilPlayableAsync(replayTree);
+                    VanillaCombatReconciler.EnsureLocalPlayPhase();
+                }
+
                 return true;
             }
         }
@@ -86,6 +96,11 @@ internal static class ReconnectRunner
 
                 HoldVisualSyncForReload();
                 netService.SetBufferMessages(true);
+                if (RunManager.Instance.State?.CurrentRoom != null)
+                {
+                    RoomLocationAlign.Capture();
+                }
+
                 ReloadGuards.CleanUpCurrentRunPreservingNetService(game, netService);
                 await ReloadGuards.WaitForFreedRunAsync();
 
@@ -112,11 +127,33 @@ internal static class ReconnectRunner
                 await PreloadManager.LoadActAssets(runState.Act);
                 RunManager.Instance.Launch();
                 game.RootSceneContainer.SetCurrentScene(NRun.Create(runState));
+                ReloadGuards.AllowNewRoomWaits();
                 await RunManager.Instance.GenerateMap();
 
-                AbstractRoom? targetRoom = AbstractRoom.FromSerializable(workingSave.PreFinishedRoom, runState)
-                    ?? CreateRoomFromCurrentHistory(runState, includeCombat: response.combatState != null);
-                await RunManager.Instance.LoadIntoLatestMapCoord(targetRoom);
+                AbstractRoom? targetRoom = RestoreSavedRoom(
+                    workingSave.PreFinishedRoom,
+                    runState,
+                    includeCombat: response.combatState != null);
+                if (response.combatState != null && targetRoom is not CombatRoom)
+                {
+                    targetRoom = null;
+                }
+
+                await LoadIntoSavedRoomAsync(targetRoom);
+                RoomLocationAlign.Restore();
+                if (CombatManager.Instance.IsInProgress && NGame.Instance?.GetTree() is SceneTree rejoinTree)
+                {
+                    await CombatReplayRebuild.WaitUntilPlayableAsync(rejoinTree);
+                    VanillaCombatReconciler.EnsureLocalPlayPhase();
+                    if (response.combatState != null)
+                    {
+                        VanillaCombatReconciler.ApplySnapshot(response.combatState);
+                        await CombatReplayRebuild.WaitUntilPlayableAsync(rejoinTree);
+                        VanillaCombatReconciler.EnsureLocalPlayPhase();
+                    }
+                }
+
+                RoomLocationAlign.Restore();
                 if (RunManager.Instance.MapDrawingsToLoad != null && NRun.Instance != null)
                 {
                     NRun.Instance.GlobalUi.MapScreen.Drawings.LoadDrawings(RunManager.Instance.MapDrawingsToLoad);
@@ -127,9 +164,15 @@ internal static class ReconnectRunner
                 RestoreLiveVisualSync(netService);
                 RelayMessageHub.ApplyCachedCursorSync();
                 ReloadGuards.ReleaseBufferHold(netService);
-                ReconnectTicketStore.Clear();
+                SaveTicket();
                 ReconnectOverlay.Hide();
                 RelayMessageHub.SendRejoinReady(netService);
+                if (CombatManager.Instance.IsInProgress && NGame.Instance?.GetTree() is SceneTree readyTree)
+                {
+                    await CombatReplayRebuild.WaitUntilPlayableAsync(readyTree);
+                    VanillaCombatReconciler.EnsureLocalPlayPhase();
+                }
+
                 return true;
             }
             catch (Exception error)
@@ -145,6 +188,66 @@ internal static class ReconnectRunner
     internal static AbstractRoom? CreateNonCombatRoomFromHistory(RunState state) =>
         CreateRoomFromCurrentHistory(state, includeCombat: false);
 
+    internal static async Task LoadIntoSavedRoomAsync(AbstractRoom? room)
+    {
+        await RunManager.Instance.LoadIntoLatestMapCoord(room);
+        if (room == null)
+        {
+            return;
+        }
+
+        AbstractRoom? current = RunManager.Instance.State?.CurrentRoom;
+        if (current != null && current.RoomType == room.RoomType)
+        {
+            return;
+        }
+
+        if (room is CombatRoom { IsPreFinished: true } && current is EventRoom)
+        {
+            return;
+        }
+
+        RelayLog.Warn($"存档房间未落地, 当前 {current?.RoomType.ToString() ?? "无"}, 目标 {room.RoomType}, 直接进入目标房间.");
+        try
+        {
+            await RunManager.Instance.EnterRoom(room);
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("already been generated", StringComparison.Ordinal))
+        {
+            RelayLog.Warn("目标战斗房间已经生成过敌人, 跳过重复进入.");
+        }
+    }
+
+    internal static AbstractRoom? RestoreSavedRoom(
+        SerializableRoom? saved,
+        RunState state,
+        bool includeCombat = true)
+    {
+        AbstractRoom? restored = TryCreateRoomFromSave(saved, state, includeCombat);
+        if (restored != null)
+        {
+            if (!includeCombat && restored is CombatRoom combat)
+            {
+                if (combat.IsPreFinished)
+                {
+                    return combat;
+                }
+
+                return CreateNonCombatRoomFromHistory(state);
+            }
+
+            return restored;
+        }
+
+        if (includeCombat)
+        {
+            AbstractRoom? history = CreateRoomFromCurrentHistory(state, includeCombat: true);
+            return history is CombatRoom ? history : null;
+        }
+
+        return CreateNonCombatRoomFromHistory(state);
+    }
+
     internal static AbstractRoom? CreateRoomFromCurrentHistory(RunState state, bool includeCombat = true)
     {
         try
@@ -152,34 +255,106 @@ internal static class ReconnectRunner
             int actHistoryCount = state.CurrentActIndex >= 0 && state.CurrentActIndex < state.MapPointHistory.Count
                 ? state.MapPointHistory[state.CurrentActIndex].Count
                 : 0;
-            if (state.VisitedMapCoords.Count == 0 || actHistoryCount < state.VisitedMapCoords.Count)
+            MapPointRoomHistoryEntry? latest = state.CurrentMapPointHistoryEntry?.Rooms.LastOrDefault();
+            if (latest == null &&
+                state.CurrentActIndex >= 0 &&
+                state.CurrentActIndex < state.MapPointHistory.Count &&
+                state.MapPointHistory[state.CurrentActIndex].Count > 0)
             {
-                return null;
+                latest = state.MapPointHistory[state.CurrentActIndex][^1].Rooms.LastOrDefault();
             }
 
-            MapPointRoomHistoryEntry? latest = state.CurrentMapPointHistoryEntry?.Rooms.LastOrDefault();
             if (latest == null)
             {
+                RelayLog.Warn($"按历史恢复房间失败: visited {state.VisitedMapCoords.Count}, history {actHistoryCount}.");
                 return null;
             }
 
-            return latest.RoomType switch
+            AbstractRoom? restored = CreateRoomByType(
+                latest.RoomType,
+                latest.ModelId,
+                state,
+                includeCombat);
+            if (restored == null)
             {
-                RoomType.Shop => new MerchantRoom(),
-                RoomType.RestSite => new RestSiteRoom(),
-                RoomType.Treasure => new TreasureRoom(state.CurrentActIndex),
-                RoomType.Map => new MapRoom(),
-                RoomType.Event when latest.ModelId != null => new EventRoom(ModelDb.GetById<EventModel>(latest.ModelId)),
-                RoomType.Monster or RoomType.Elite or RoomType.Boss when includeCombat && latest.ModelId != null =>
-                    new CombatRoom(ModelDb.GetById<EncounterModel>(latest.ModelId).ToMutable(), state),
-                _ => null
-            };
+                RelayLog.Warn($"按历史恢复房间失败: {latest.RoomType} {latest.ModelId?.Entry ?? "无模型"}.");
+            }
+
+            return restored;
         }
         catch (Exception error)
         {
             RelayLog.Warn($"按历史恢复房间失败: {error.Message}");
             return null;
         }
+    }
+
+    private static AbstractRoom? TryCreateRoomFromSave(
+        SerializableRoom? saved,
+        RunState state,
+        bool includeCombat)
+    {
+        if (saved == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            AbstractRoom? vanilla = AbstractRoom.FromSerializable(saved, state);
+            if (vanilla != null)
+            {
+                return vanilla;
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"原版无法还原房间 {saved.RoomType}: {error.Message}");
+        }
+
+        ModelId? modelId = saved.RoomType == RoomType.Event ? saved.EventId : saved.EncounterId;
+        AbstractRoom? created = CreateRoomByType(
+            saved.RoomType,
+            modelId,
+            state,
+            includeCombat && !saved.IsPreFinished);
+        if (created is CombatRoom combat && saved.IsPreFinished)
+        {
+            combat.MarkPreFinished();
+        }
+
+        return created;
+    }
+
+    private static AbstractRoom? CreateRoomByType(
+        RoomType roomType,
+        ModelId? modelId,
+        RunState state,
+        bool includeCombat)
+    {
+        int actIndex = Math.Clamp(state.CurrentActIndex, 0, 2);
+        return roomType switch
+        {
+            RoomType.Shop => new MerchantRoom(),
+            RoomType.RestSite => new RestSiteRoom(),
+            RoomType.Treasure => new TreasureRoom(actIndex),
+            RoomType.Map => new MapRoom(),
+            RoomType.Event when modelId != null => new EventRoom(ModelDb.GetById<EventModel>(modelId)),
+            RoomType.Monster or RoomType.Elite or RoomType.Boss when modelId != null =>
+                CreateCombatRoom(modelId, state, includeCombat),
+            _ => null
+        };
+    }
+
+    private static CombatRoom CreateCombatRoom(ModelId modelId, RunState state, bool includeCombat)
+    {
+        CombatRoom room = new(ModelDb.GetById<EncounterModel>(modelId).ToMutable(), state);
+        if (!includeCombat)
+        {
+            room.MarkPreFinished();
+        }
+
+        return room;
     }
 
     internal static void HoldVisualSyncForReload() => BeginHoldVisualSync();
@@ -193,7 +368,8 @@ internal static class ReconnectRunner
         {
             try
             {
-                if (CombatManager.Instance.IsInProgress)
+                if (CombatManager.Instance.IsInProgress &&
+                    RunManager.Instance.State?.CurrentRoom is CombatRoom)
                 {
                     __result.serializableRun.PreFinishedRoom = null;
                     return;
@@ -289,6 +465,7 @@ internal static class ReconnectRunner
             }
 
             EnterJoinedLobby(screen, joinFlow, result);
+            SaveTicket();
         }
         catch (OperationCanceledException)
         {
@@ -412,6 +589,53 @@ internal static class ReconnectRunner
             }
 
             joinFlow.NetService.Disconnect(NetError.RunInProgress);
+        }
+    }
+
+    internal static bool CanHotSwapLiveCombat()
+    {
+        try
+        {
+            if (!CombatManager.Instance.IsInProgress)
+            {
+                return false;
+            }
+
+            Player? me = LocalContext.GetMe(RunManager.Instance.State);
+            PlayerCombatState? combat = me?.PlayerCombatState;
+            if (combat == null)
+            {
+                return false;
+            }
+
+            if (combat.Phase != PlayerTurnPhase.Play || combat.Hand.Cards.Count == 0)
+            {
+                return false;
+            }
+
+            if (RunManager.Instance.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
+            {
+                return false;
+            }
+
+            return TurnLoopAlive();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool TurnLoopAlive()
+    {
+        try
+        {
+            Task? loop = CombatManager.Instance.DebugOnlyCurrentTurnLoopTask;
+            return loop != null && !loop.IsCompleted && !loop.IsFaulted && !loop.IsCanceled;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -784,13 +1008,18 @@ internal static class ReconnectRunner
                         if (CombatSeatRetainer.InCombat() &&
                             RunManager.Instance.IsInProgress &&
                             rejoin.combatState != null &&
+                            CanHotSwapLiveCombat() &&
                             AttachRejoinService(joinFlow.NetService, rejoin.serializableRun))
                         {
                             INetGameService live = RunManager.Instance.NetService!;
                             RestoreLiveVisualSync(live);
                             RelayMessageHub.ApplyCachedCursorSync();
-                            bool synced = VanillaCombatReconciler.MatchesCurrentState(rejoin.combatState) ||
-                                VanillaCombatReconciler.ApplySnapshot(rejoin.combatState);
+                            bool synced = VanillaCombatReconciler.MatchesCurrentState(rejoin.combatState);
+                            if (!synced)
+                            {
+                                RelayLog.Warn("热替换后战斗状态与主机不一致, 改为战斗回放.");
+                            }
+
                             if (!synced)
                             {
                                 lease?.Dispose();
@@ -818,9 +1047,43 @@ internal static class ReconnectRunner
                                 return;
                             }
 
-                            ReconnectTicketStore.Clear();
+                            SaveTicket();
                             ReconnectOverlay.Hide();
                             RelayMessageHub.SendRejoinReady(live);
+                            if (CombatManager.Instance.IsInProgress && NGame.Instance?.GetTree() is SceneTree hotSwapTree)
+                            {
+                                await CombatReplayRebuild.WaitUntilPlayableAsync(hotSwapTree);
+                                VanillaCombatReconciler.EnsureLocalPlayPhase();
+                            }
+
+                            if (CombatManager.Instance.IsInProgress &&
+                                (!TurnLoopAlive() || !CanHotSwapLiveCombat()))
+                            {
+                                RelayLog.Warn("热替换后战斗回合循环已中断, 改为战斗回放.");
+                                lease?.Dispose();
+                                lease = null;
+                                bool rebuilt = await CombatReplayRebuild.TryRebuildAsync(live, rejoin);
+                                if (!rebuilt)
+                                {
+                                    RelayLog.Warn("战中重连未能同步战斗, 改为整局重载.");
+                                    bool loaded = await NetUpdatePump.PumpUntilAsync(
+                                        live,
+                                        () => LoadRejoinAsync(live, rejoin, allowCombatReplay: false));
+                                    if (!loaded)
+                                    {
+                                        live.Disconnect(NetError.InternalError, now: true);
+                                        if (NGame.Instance != null)
+                                        {
+                                            await NGame.Instance.ReturnToMainMenu();
+                                        }
+
+                                        RelayUi.ShowMessage("重连失败", "战中重连重载失败, 已返回主菜单.");
+                                    }
+                                }
+
+                                return;
+                            }
+
                             RelayLog.Info("战中重连已热替换客机连接.");
                             return;
                         }
@@ -927,8 +1190,174 @@ internal static class ReconnectRunner
             RoomCode = roomCode,
             NetId = RelayConfig.GetOrCreateClientNetId(),
             Nickname = RelayConfig.EffectiveNickname,
-            StartTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+            StartTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            IsHost = DetectIsHost(),
+            RoomIndex = ReadRoomIndex(),
+            NextRoomId = ReadNextRoomId()
         };
+    }
+
+    private static int? ReadRoomIndex()
+    {
+        try
+        {
+            return RunManager.Instance?.State?.CurrentRoom?.Id;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int? ReadNextRoomId()
+    {
+        try
+        {
+            return RunManager.Instance?.State?.NextRoomId;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static bool TryAutoRejoinFromMenu()
+    {
+        if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled)
+        {
+            return false;
+        }
+
+        if (RunManager.Instance?.IsInProgress == true)
+        {
+            return false;
+        }
+
+        ReconnectTicket? ticket = ReconnectTicketStore.Load();
+        if (ticket == null || ticket.IsHost || !IsFreshTicket(ticket))
+        {
+            if (ticket != null && !IsFreshTicket(ticket))
+            {
+                ReconnectTicketStore.Clear();
+            }
+
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(ticket.RoomId) && string.IsNullOrWhiteSpace(ticket.RoomCode))
+        {
+            return false;
+        }
+
+        if (Interlocked.CompareExchange(ref _menuRejoin, 1, 0) != 0)
+        {
+            return true;
+        }
+
+        _ = AutoRejoinFromMenuAsync(ticket);
+        return true;
+    }
+
+    [HarmonyPatch(typeof(NMainMenu), "_Ready")]
+    private static class MainMenuAutoRejoinPatch
+    {
+        private static void Postfix()
+        {
+            TryAutoRejoinFromMenu();
+        }
+    }
+
+    [HarmonyPatch(typeof(NRun), "_Ready")]
+    private static class RunReadySaveTicketPatch
+    {
+        private static void Postfix()
+        {
+            if (ModGuard.AllowsGameplay && RelayConfig.Enabled)
+            {
+                SaveTicket();
+            }
+        }
+    }
+
+    private static async Task AutoRejoinFromMenuAsync(ReconnectTicket ticket)
+    {
+        try
+        {
+            RelayLog.Info($"发现重连票据, 准备自动回到房间 {ticket.RoomCode}{ticket.RoomId}.");
+            for (int attempt = 0; attempt < 40; attempt++)
+            {
+                NMainMenu? menu = NGame.Instance?.MainMenu;
+                if (menu != null && GodotObject.IsInstanceValid(menu))
+                {
+                    NJoinFriendScreen screen = menu.OpenMultiplayerSubmenu().OnJoinFriendsPressed();
+                    IClientConnectionInitializer initializer = CreateInitializer(ticket);
+                    await screen.JoinGameAsync(initializer);
+                    for (int wait = 0; wait < 40; wait++)
+                    {
+                        if (RunManager.Instance?.IsInProgress == true || FindSelectScreen() != null)
+                        {
+                            SaveTicket();
+                            return;
+                        }
+
+                        await Task.Delay(250);
+                    }
+                }
+
+                await Task.Delay(500);
+            }
+
+            RelayLog.Warn("主菜单自动重连超时.");
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"主菜单自动重连失败: {error.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _menuRejoin, 0);
+        }
+    }
+
+    private static NCharacterSelectScreen? FindSelectScreen()
+    {
+        NMainMenu? menu = NGame.Instance?.MainMenu;
+        return menu?.SubmenuStack.Peek() as NCharacterSelectScreen;
+    }
+
+    private static bool IsFreshTicket(ReconnectTicket ticket)
+    {
+        if (ticket.StartTime <= 0)
+        {
+            return false;
+        }
+
+        long age = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ticket.StartTime;
+        return age >= 0 && age <= 15 * 60;
+    }
+
+    private static bool DetectIsHost()
+    {
+        try
+        {
+            INetGameService? service = RunManager.Instance?.NetService;
+            if (service is NetHostGameService)
+            {
+                return true;
+            }
+
+            NMainMenu? menu = NGame.Instance?.MainMenu;
+            if (menu?.SubmenuStack.Peek() is NCharacterSelectScreen select &&
+                select.Lobby?.NetService is NetHostGameService)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
     }
 
     private static IClientConnectionInitializer CreateInitializer(ReconnectTicket ticket)

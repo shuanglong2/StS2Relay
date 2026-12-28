@@ -14,6 +14,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "StS2Relay.PatchProbe", "Tes
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "StS2Relay.Smoke", "Test\StS2Relay.Smoke\StS2Relay.Smoke.csproj", "{C9A13E26-4F70-4D81-9E35-70AC2F6D9B44}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "StS2Relay.LiveTests", "Test\StS2Relay.LiveTests\StS2Relay.LiveTests.csproj", "{D1C24F37-6A82-4E93-9F57-92CE4F8D1B66}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -48,6 +50,10 @@ Global
 		{C9A13E26-4F70-4D81-9E35-70AC2F6D9B44}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{C9A13E26-4F70-4D81-9E35-70AC2F6D9B44}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{C9A13E26-4F70-4D81-9E35-70AC2F6D9B44}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D1C24F37-6A82-4E93-9F57-92CE4F8D1B66}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D1C24F37-6A82-4E93-9F57-92CE4F8D1B66}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D1C24F37-6A82-4E93-9F57-92CE4F8D1B66}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D1C24F37-6A82-4E93-9F57-92CE4F8D1B66}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

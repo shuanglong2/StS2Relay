@@ -13,6 +13,9 @@ internal sealed class ReconnectTicket
     public ulong NetId { get; set; }
     public string Nickname { get; set; } = string.Empty;
     public long StartTime { get; set; }
+    public bool IsHost { get; set; }
+    public int? RoomIndex { get; set; }
+    public int? NextRoomId { get; set; }
 }
 
 internal static class ReconnectTicketStore

@@ -590,13 +590,27 @@ function Start-OriginRole([string]$Role, [string]$Position)
         $env:LOCALAPPDATA = Get-RoleDataDir $Role
         $env:DOTNET_ROOT = Join-Path $script:LiveRoot "dotnet9"
         $env:DOTNET_MULTILEVEL_LOOKUP = "0"
-        $process = Start-Process -FilePath $exe -WorkingDirectory (Get-RoleDir $Role) -PassThru -ArgumentList @(
+        $gameArgs = @(
             "--path", $script:OriginDir,
             "--windowed",
             "--resolution", "960x540",
             "--position", $Position,
             "--log-file", $logFile
         )
+        if ($env:STS2RELAY_LIVE_TEST -eq "1")
+        {
+            $statusFile = Join-Path $script:LiveRoot "logs\$Role-status.json"
+            $cmdFile = Join-Path $script:LiveRoot "logs\$Role-cmd.txt"
+            $gameArgs += @(
+                "--relay-debug",
+                "--relay-role=$Role",
+                "--relay-drive=manual",
+                "--relay-status=$statusFile",
+                "--relay-cmd=$cmdFile"
+            )
+        }
+
+        $process = Start-Process -FilePath $exe -WorkingDirectory (Get-RoleDir $Role) -PassThru -ArgumentList $gameArgs
     }
     finally
     {

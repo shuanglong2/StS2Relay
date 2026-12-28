@@ -33,7 +33,7 @@ internal static class RelaySlReloader
         }
 
         bool cleanedUp = false;
-        using (ReloadGuards.Enter())
+        using (ReloadGuards.Enter(dropStaleBuffer: true))
         {
             ReconnectOverlay.Show("正在重新载入存档...");
             try
@@ -51,6 +51,7 @@ internal static class RelaySlReloader
                     await RelaySlCoordinator.WaitBarrierAsync(requestId, stage: 1, netService, barrierPeers);
                 }
 
+                RoomLocationAlign.Capture();
                 ReloadGuards.CleanUpCurrentRunPreservingNetService(game, netService);
                 cleanedUp = true;
                 await ReloadGuards.WaitForFreedRunAsync();
@@ -82,10 +83,16 @@ internal static class RelaySlReloader
                 await PreloadManager.LoadActAssets(runState.Act);
                 RunManager.Instance.Launch();
                 game.RootSceneContainer.SetCurrentScene(NRun.Create(runState));
+                ReloadGuards.AllowNewRoomWaits();
                 await RunManager.Instance.GenerateMap();
 
-                AbstractRoom? targetRoom = AbstractRoom.FromSerializable(workingSave.PreFinishedRoom, runState);
-                await RunManager.Instance.LoadIntoLatestMapCoord(targetRoom);
+                AbstractRoom? targetRoom = ReconnectRunner.RestoreSavedRoom(
+                    workingSave.PreFinishedRoom,
+                    runState,
+                    includeCombat: false);
+                RelayLog.Info($"SL 恢复房间: {targetRoom?.RoomType.ToString() ?? "重 roll"} {targetRoom?.ModelId?.Entry ?? string.Empty}.");
+                await ReconnectRunner.LoadIntoSavedRoomAsync(targetRoom);
+                RoomLocationAlign.Restore();
                 if (RunManager.Instance.MapDrawingsToLoad != null && NRun.Instance != null)
                 {
                     NRun.Instance.GlobalUi.MapScreen.Drawings.LoadDrawings(RunManager.Instance.MapDrawingsToLoad);
@@ -123,6 +130,7 @@ internal static class RelaySlReloader
             finally
             {
                 Interlocked.Exchange(ref _reloading, 0);
+                ReloadActionHold.FinishReload();
             }
         }
     }

@@ -123,6 +123,15 @@ Linux 服务端从 GitHub Actions 的 `StS2Relay-linux-server` 产物获取.
 
 Windows 下可直接运行 `Scripts/Start_Live.bat`. 它会先停掉旧的 Origin 双开进程, 再按 Server, Gateway, Host, Client 逐一打开独立窗口. 四个终端标题分别是 `Server`, `Gateway`, `Host`, `Client`. 两个游戏窗口标题分别带 `[Host]` 和 `[Client]`. 主机连 `127.0.0.1:39000`, 客机经网关连 `127.0.0.1:39010`.
 
+本机自动化联调运行:
+
+```powershell
+dotnet build StS2Relay.sln -c Release
+dotnet run --project Test/StS2Relay.LiveTests/StS2Relay.LiveTests.csproj -c Release
+```
+
+用例范围见根目录 `Tester.md`. 套件会自己拉起 Server, Gateway, Host, Client, 经 Gateway 注入 `cut` / `down` / `up`, 并在需要时杀掉再启动客机.
+
 也可以继续单独运行:
 
 1. `Start_Server.bat`

@@ -5,6 +5,7 @@ using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Checksums;
@@ -48,6 +49,7 @@ internal static class VanillaCombatReconciler
     {
         if (MatchesCurrentState(snapshot))
         {
+            EnsureLocalPlayPhase();
             ReconnectOverlay.Hide();
             return true;
         }
@@ -65,9 +67,10 @@ internal static class VanillaCombatReconciler
             }
 
             HashSet<Creature> matchedCreatures = new();
-            foreach (NetFullCombatState.CreatureState creatureState in snapshot.Creatures)
+            for (int creatureIndex = 0; creatureIndex < snapshot.Creatures.Count; creatureIndex++)
             {
-                Creature? creature = FindCreature(combat, run, creatureState, matchedCreatures);
+                NetFullCombatState.CreatureState creatureState = snapshot.Creatures[creatureIndex];
+                Creature? creature = FindCreature(combat, run, creatureState, matchedCreatures, creatureIndex);
                 if (creature == null)
                 {
                     continue;
@@ -87,6 +90,15 @@ internal static class VanillaCombatReconciler
                 creature.SetCurrentHpInternal(creatureState.currentHp);
                 RestoreBlock(creature, creatureState.block);
                 ApplyPowers(creature, creatureState, restore);
+                creature.SetMaxHpInternal(creatureState.maxHp);
+                creature.SetCurrentHpInternal(creatureState.currentHp);
+                RestoreBlock(creature, creatureState.block);
+            }
+
+            foreach (Creature extra in combat.Creatures.Where(creature => !creature.IsPlayer && !matchedCreatures.Contains(creature)).ToList())
+            {
+                restore.Add(() => combat.AddCreature(extra));
+                combat.RemoveCreature(extra);
             }
 
             foreach (NetFullCombatState.PlayerState playerState in snapshot.Players)
@@ -120,6 +132,8 @@ internal static class VanillaCombatReconciler
                 player.PlayerCombatState.TurnNumber = playerState.turnNumber;
                 player.PlayerCombatState.Phase = playerState.phase;
                 ApplyPiles(player, playerState, restore);
+                ApplyPotions(player, playerState, restore);
+                ApplyRelics(player, playerState, restore);
                 player.PlayerRng.LoadFromSerializable(playerState.rngSet);
                 player.RelicGrabBag.LoadFromSerializable(playerState.relicGrabBag);
             }
@@ -163,24 +177,75 @@ internal static class VanillaCombatReconciler
             uint hostHash = RunManager.Instance.ChecksumTracker.GenerateChecksum(snapshot);
             if (projectedHash != hostHash)
             {
-                RelayLog.Warn("投影校验和仍不一致, 回滚原位修复.");
+                RelayLog.Warn("投影校验和仍不一致, 回滚原位修复. " + DescribeMismatch(projected, snapshot));
                 Rollback(restore);
+                EnsureLocalPlayPhase();
                 return false;
             }
 
             RefreshUi(run);
+            EnsureLocalPlayPhase();
             ReconnectOverlay.Hide();
             return true;
         }
         catch (Exception error)
         {
-            RelayLog.Error($"原位修复失败, 正在回滚: {error.Message}");
+            RelayLog.Error($"原位修复失败, 正在回滚: {error}");
             Rollback(restore);
+            EnsureLocalPlayPhase();
             return false;
         }
         finally
         {
             lease.Dispose();
+        }
+    }
+
+    public static void EnsureLocalPlayPhase()
+    {
+        try
+        {
+            if (!CombatManager.Instance.IsInProgress)
+            {
+                return;
+            }
+
+            if (RunManager.Instance.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
+            {
+                return;
+            }
+
+            RunState? run = RunManager.Instance.State;
+            if (run == null)
+            {
+                return;
+            }
+
+            bool changed = false;
+            foreach (Player player in run.Players)
+            {
+                PlayerCombatState? combat = player.PlayerCombatState;
+                if (combat == null)
+                {
+                    continue;
+                }
+
+                if (combat.Phase is PlayerTurnPhase.Start or PlayerTurnPhase.AutoPrePlay)
+                {
+                    combat.Phase = PlayerTurnPhase.Play;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                RelayLog.Warn("出牌阶段已开始, 已把仍停在回合准备中的玩家切到可出牌.");
+                RefreshUi(run);
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"补齐可出牌阶段失败: {error.Message}");
         }
     }
 
@@ -226,9 +291,22 @@ internal static class VanillaCombatReconciler
 
                 RelayLog.Warn($"校验和分歧, 开始原位自愈. 本地 {local.checksum}, 远端 {remoteChecksum.checksum}.");
                 _hostHealLease ??= SessionCoordinator.Acquire(HoldKind.DesyncHealingHold);
-                _hostHealDeadlineUtc = DateTime.UtcNow.AddSeconds(10);
+                _hostHealDeadlineUtc = DateTime.UtcNow.AddSeconds(30);
                 ReconnectOverlay.Show("检测到状态分歧, 正在原位修复...");
-                RelayMessageHub.SendHealSnapshot(remoteId, local.id, snapshot);
+                NetFullCombatState healState = snapshot;
+                try
+                {
+                    if (CombatManager.Instance.IsInProgress && RunManager.Instance.State != null)
+                    {
+                        healState = NetFullCombatState.FromRun(RunManager.Instance.State, null);
+                    }
+                }
+                catch (Exception error)
+                {
+                    RelayLog.Warn($"采集当前战斗快照失败, 改用校验和快照: {error.Message}");
+                }
+
+                RelayMessageHub.SendHealSnapshot(remoteId, local.id, healState);
                 return false;
             }
             catch (Exception error)
@@ -303,11 +381,23 @@ internal static class VanillaCombatReconciler
         CombatState combat,
         RunState run,
         NetFullCombatState.CreatureState state,
-        HashSet<Creature> matchedCreatures)
+        HashSet<Creature> matchedCreatures,
+        int index)
     {
         if (state.playerId.HasValue)
         {
             return run.Players.FirstOrDefault(player => player.NetId == state.playerId.Value)?.Creature;
+        }
+
+        if (index >= 0 && index < combat.Creatures.Count)
+        {
+            Creature indexed = combat.Creatures[index];
+            if (!indexed.IsPlayer &&
+                !matchedCreatures.Contains(indexed) &&
+                indexed.Monster?.Id == state.monsterId)
+            {
+                return indexed;
+            }
         }
 
         return combat.Creatures.FirstOrDefault(creature =>
@@ -333,43 +423,44 @@ internal static class VanillaCombatReconciler
         NetFullCombatState.CreatureState state,
         List<Action> restore)
     {
-        List<PowerModel> original = creature.Powers.ToList();
+        List<PowerModel> original = creature.Powers?.ToList() ?? new List<PowerModel>();
         List<(PowerModel Power, int Amount)> snapshotPowers = original
             .Select(power => (power, power.Amount))
             .ToList();
         restore.Add(() =>
         {
-            foreach (PowerModel current in creature.Powers.ToList())
+            foreach (PowerModel current in creature.Powers?.ToList() ?? new List<PowerModel>())
             {
                 creature.RemovePowerInternal(current);
             }
 
             foreach ((PowerModel power, int amount) in snapshotPowers)
             {
-                creature.ApplyPowerInternal(power.ToMutable(amount));
+                ApplyPowerAmount(creature, power, amount);
             }
         });
 
-        List<PowerModel> unmatched = original.ToList();
-        foreach (NetFullCombatState.PowerState wanted in state.powers)
+        foreach (PowerModel current in original)
         {
-            PowerModel? match = unmatched.FirstOrDefault(power => power.Id == wanted.id);
-            if (match != null)
-            {
-                unmatched.Remove(match);
-                match.SetAmount(wanted.amount);
-            }
-            else
-            {
-                PowerModel mutable = ModelDb.GetById<PowerModel>(wanted.id).ToMutable(wanted.amount);
-                creature.ApplyPowerInternal(mutable);
-            }
+            creature.RemovePowerInternal(current);
         }
 
-        foreach (PowerModel extra in unmatched)
+        foreach (NetFullCombatState.PowerState wanted in state.powers ?? new List<NetFullCombatState.PowerState>())
         {
-            creature.RemovePowerInternal(extra);
+            ApplyPowerAmount(creature, ModelDb.GetById<PowerModel>(wanted.id), wanted.amount);
         }
+    }
+
+    private static void ApplyPowerAmount(Creature creature, PowerModel power, int amount)
+    {
+        if (amount == 0)
+        {
+            return;
+        }
+
+        PowerModel canonical = power.IsMutable ? ModelDb.GetById<PowerModel>(power.Id) : power;
+        PowerModel mutable = canonical.ToMutable();
+        mutable.ApplyInternal(creature, amount, silent: true);
     }
 
     private static void ApplyPiles(Player player, NetFullCombatState.PlayerState state, List<Action> restore)
@@ -412,10 +503,143 @@ internal static class VanillaCombatReconciler
                     card.EnergyCost.SetCustomBaseCost(cardState.energyCost.Value);
                 }
 
+                if (cardState.keywords != null)
+                {
+                    foreach (CardKeyword keyword in cardState.keywords)
+                    {
+                        if (!card.Keywords.Contains(keyword))
+                        {
+                            card.AddKeyword(keyword);
+                        }
+                    }
+                }
+
+                if (cardState.affliction != null)
+                {
+                    AfflictionModel affliction = ModelDb.GetById<AfflictionModel>(cardState.affliction).ToMutable();
+                    card.AfflictInternal(affliction, cardState.afflictionCount);
+                }
+
                 combat?.AddCard(card, player);
                 pile.AddInternal(card, silent: true);
             }
         }
+    }
+
+    private static void ApplyPotions(Player player, NetFullCombatState.PlayerState state, List<Action> restore)
+    {
+        List<PotionModel> original = player.Potions.ToList();
+        restore.Add(() =>
+        {
+            foreach (PotionModel potion in player.Potions.ToList())
+            {
+                player.RemovePotionInternal(potion);
+            }
+
+            foreach (PotionModel potion in original)
+            {
+                player.AddPotionInternal(potion, silent: true);
+            }
+        });
+
+        foreach (PotionModel potion in player.Potions.ToList())
+        {
+            player.RemovePotionInternal(potion);
+        }
+
+        foreach (NetFullCombatState.PotionState potionState in state.potions)
+        {
+            PotionModel potion = ModelDb.GetById<PotionModel>(potionState.id).ToMutable();
+            player.AddPotionInternal(potion, silent: true);
+        }
+    }
+
+    private static void ApplyRelics(Player player, NetFullCombatState.PlayerState state, List<Action> restore)
+    {
+        List<RelicModel> original = player.Relics.ToList();
+        restore.Add(() =>
+        {
+            foreach (RelicModel relic in player.Relics.ToList())
+            {
+                player.RemoveRelicInternal(relic, silent: true);
+            }
+
+            foreach (RelicModel relic in original)
+            {
+                player.AddRelicInternal(relic, silent: true);
+            }
+        });
+
+        foreach (RelicModel relic in player.Relics.ToList())
+        {
+            player.RemoveRelicInternal(relic, silent: true);
+        }
+
+        foreach (NetFullCombatState.RelicState relicState in state.relics)
+        {
+            player.AddRelicInternal(RelicModel.FromSerializable(relicState.relic), silent: true);
+        }
+    }
+
+    private static string DescribeMismatch(NetFullCombatState projected, NetFullCombatState snapshot)
+    {
+        List<string> diffs = new();
+        int creatures = Math.Min(projected.Creatures.Count, snapshot.Creatures.Count);
+        if (projected.Creatures.Count != snapshot.Creatures.Count)
+        {
+            diffs.Add($"creatures {projected.Creatures.Count}/{snapshot.Creatures.Count}");
+        }
+
+        for (int i = 0; i < creatures; i++)
+        {
+            NetFullCombatState.CreatureState left = projected.Creatures[i];
+            NetFullCombatState.CreatureState right = snapshot.Creatures[i];
+            if (left.currentHp != right.currentHp || left.block != right.block || left.maxHp != right.maxHp)
+            {
+                diffs.Add($"c{i} hp {left.currentHp}/{right.currentHp} blk {left.block}/{right.block}");
+            }
+
+            string leftPowers = string.Join(",", (left.powers ?? []).Select(power => power.id.Entry + ":" + power.amount));
+            string rightPowers = string.Join(",", (right.powers ?? []).Select(power => power.id.Entry + ":" + power.amount));
+            if (leftPowers != rightPowers)
+            {
+                diffs.Add($"c{i} powers {leftPowers} vs {rightPowers}");
+            }
+        }
+
+        int players = Math.Min(projected.Players.Count, snapshot.Players.Count);
+        for (int i = 0; i < players; i++)
+        {
+            NetFullCombatState.PlayerState left = projected.Players[i];
+            NetFullCombatState.PlayerState right = snapshot.Players[i];
+            if (left.gold != right.gold || left.energy != right.energy || left.turnNumber != right.turnNumber || left.phase != right.phase)
+            {
+                diffs.Add($"p{left.playerId} gold {left.gold}/{right.gold} energy {left.energy}/{right.energy} turn {left.turnNumber}/{right.turnNumber} phase {left.phase}/{right.phase}");
+            }
+
+            string leftPiles = string.Join(";", left.piles.Select(pile => pile.pileType + ":" + string.Join(",", pile.cards.Select(card => card.card.Id?.Entry ?? "?"))));
+            string rightPiles = string.Join(";", right.piles.Select(pile => pile.pileType + ":" + string.Join(",", pile.cards.Select(card => card.card.Id?.Entry ?? "?"))));
+            if (leftPiles != rightPiles)
+            {
+                diffs.Add($"p{left.playerId} piles");
+            }
+
+            string leftPotions = string.Join(",", left.potions.Select(potion => potion.id.Entry));
+            string rightPotions = string.Join(",", right.potions.Select(potion => potion.id.Entry));
+            if (leftPotions != rightPotions)
+            {
+                diffs.Add($"p{left.playerId} potions {leftPotions} vs {rightPotions}");
+            }
+
+            string leftRelics = string.Join(",", left.relics.Select(relic => relic.relic?.Id?.Entry ?? "?"));
+            string rightRelics = string.Join(",", right.relics.Select(relic => relic.relic?.Id?.Entry ?? "?"));
+            if (leftRelics != rightRelics)
+            {
+                diffs.Add($"p{left.playerId} relics {leftRelics} vs {rightRelics}");
+            }
+        }
+
+        return diffs.Count == 0 ? "字段表面一致, 可能是 RNG/序号/关键词." : string.Join(" | ", diffs);
     }
 
     private static void RefreshUi(RunState run)

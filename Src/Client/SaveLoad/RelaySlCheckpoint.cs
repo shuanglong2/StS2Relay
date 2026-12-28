@@ -1,8 +1,11 @@
 using HarmonyLib;
+using MegaCrit.Sts2.Core.DevConsole;
+using MegaCrit.Sts2.Core.DevConsole.ConsoleCommands;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Runs.History;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Saves.Managers;
 using MegaCrit.Sts2.Core.Saves.Runs;
@@ -55,7 +58,8 @@ internal static class RelaySlCheckpoint
                 return;
             }
 
-            AbstractRoom? persisted = preFinishedRoom is { IsPreFinished: true } ? preFinishedRoom : null;
+            FillLatestHistoryModelId();
+            AbstractRoom? persisted = ResolveCheckpointRoom(preFinishedRoom);
             SerializableRun snapshot = CloneSave(RunManager.Instance.ToSave(persisted));
             lock (Sync)
             {
@@ -86,7 +90,13 @@ internal static class RelaySlCheckpoint
             RelayLog.Warn($"等待当前存档写入完成失败: {error.Message}");
         }
 
+        CaptureLiveIfHost();
         SerializableRun? inMemory = Current;
+        if (inMemory != null)
+        {
+            return inMemory;
+        }
+
         try
         {
             if (SaveManager.Instance.HasMultiplayerRunSave)
@@ -96,19 +106,63 @@ internal static class RelaySlCheckpoint
                     SaveManager.Instance.LoadAndCanonicalizeMultiplayerRunSave(netId);
                 if (readResult.Success && readResult.SaveData != null)
                 {
-                    if (inMemory == null || readResult.SaveData.StartTime == inMemory.StartTime)
-                    {
-                        return CloneSave(readResult.SaveData);
-                    }
+                    return CloneSave(readResult.SaveData);
                 }
             }
         }
         catch (Exception error)
         {
-            RelayLog.Warn($"读取磁盘多人存档失败, 回退内存检查点: {error.Message}");
+            RelayLog.Warn($"读取磁盘多人存档失败: {error.Message}");
         }
 
-        return inMemory;
+        return null;
+    }
+
+    public static void CaptureLiveIfHost()
+    {
+        AbstractRoom? current = RunManager.Instance.State?.CurrentRoom;
+        if (current == null)
+        {
+            return;
+        }
+
+        CaptureFromSaveHook(
+            current is { IsPreFinished: true } ? current : null,
+            "SL 前同步当前进度");
+    }
+
+    internal static AbstractRoom? ResolveCheckpointRoom(AbstractRoom? preFinishedRoom)
+    {
+        if (preFinishedRoom != null)
+        {
+            return preFinishedRoom;
+        }
+
+        return RunManager.Instance.State?.CurrentRoom;
+    }
+
+    internal static void FillLatestHistoryModelId(AbstractRoom? room = null)
+    {
+        try
+        {
+            RunState? state = RunManager.Instance?.State;
+            AbstractRoom? current = room ?? state?.CurrentRoom;
+            MapPointRoomHistoryEntry? latest = state?.CurrentMapPointHistoryEntry?.Rooms.LastOrDefault();
+            if (current?.ModelId == null || latest == null)
+            {
+                return;
+            }
+
+            if (latest.RoomType == current.RoomType && latest.ModelId == null)
+            {
+                latest.ModelId = current.ModelId;
+                RelayLog.Info($"已补全房间历史模型: {current.RoomType} {current.ModelId.Entry}.");
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"补全房间历史模型失败: {error.Message}");
+        }
     }
 
     public static async Task MergeLocalPreFinishedRoomRewardsAsync(
@@ -177,6 +231,67 @@ internal static class RelaySlCheckpoint
         }
     }
 
+    [HarmonyPatch(typeof(RunManager), nameof(RunManager.EnterRoomDebug))]
+    private static class EnterRoomDebugCheckpointPatch
+    {
+        private static void Postfix(ref Task<AbstractRoom> __result)
+        {
+            __result = SaveAfterDebugRoomAsync(__result);
+        }
+    }
+
+    private static async Task<AbstractRoom> SaveAfterDebugRoomAsync(Task<AbstractRoom> original)
+    {
+        AbstractRoom room = await original;
+        if (!ModGuard.AllowsGameplay ||
+            !RelayConfig.Enabled ||
+            RelaySlReloader.IsReloading ||
+            ReloadGuards.IsReloading)
+        {
+            return room;
+        }
+
+        FillLatestHistoryModelId(room);
+        if (RunManager.Instance.NetService?.Type == NetGameType.Host)
+        {
+            await SaveManager.Instance.SaveRun(null, saveProgress: false);
+        }
+
+        return room;
+    }
+
+    [HarmonyPatch(typeof(EventConsoleCmd), nameof(EventConsoleCmd.Process))]
+    private static class EventConsoleCheckpointPatch
+    {
+        private static void Postfix(ref CmdResult __result)
+        {
+            if (__result.task == null)
+            {
+                return;
+            }
+
+            __result = new CmdResult(SaveAfterEventJumpAsync(__result.task), __result.success, __result.msg);
+        }
+    }
+
+    private static async Task SaveAfterEventJumpAsync(Task original)
+    {
+        await original;
+        if (!ModGuard.AllowsGameplay ||
+            !RelayConfig.Enabled ||
+            RelaySlReloader.IsReloading ||
+            ReloadGuards.IsReloading)
+        {
+            return;
+        }
+
+        FillLatestHistoryModelId();
+        if (RunManager.Instance.NetService?.Type == NetGameType.Host)
+        {
+            await SaveManager.Instance.SaveRun(null, saveProgress: false);
+        }
+    }
+
     [HarmonyPatch(typeof(RunManager), nameof(RunManager.EnterAct))]
     private static class EnterActCheckpointPatch
     {
@@ -197,8 +312,7 @@ internal static class RelaySlCheckpoint
             return;
         }
 
-        if (RunManager.Instance.NetService?.Type == NetGameType.Host &&
-            RunManager.Instance.State is { VisitedMapCoords.Count: 0 })
+        if (RunManager.Instance.NetService?.Type == NetGameType.Host)
         {
             await SaveManager.Instance.SaveRun(null, saveProgress: false);
         }

@@ -365,6 +365,7 @@ internal sealed class RelayLink : IAsyncDisposable
                 int read = await _stream.ReadAsync(prefix, cancellationToken);
                 if (read == 0)
                 {
+                    RelayLog.Warn("中继 TCP 接收结束: 对端关闭连接.");
                     break;
                 }
 
@@ -400,6 +401,7 @@ internal sealed class RelayLink : IAsyncDisposable
                 int length = BinaryPrimitives.ReadInt32BigEndian(lengthBytes);
                 if (length is <= 0 or > RelayConstants.MaxTcpBinaryBytes)
                 {
+                    RelayLog.Warn($"中继 TCP 接收结束: 非法帧长度 {length}.");
                     break;
                 }
 
@@ -438,6 +440,17 @@ internal sealed class RelayLink : IAsyncDisposable
         _udp = null;
         _lastUdpReceiveUtc = DateTime.UtcNow.AddMilliseconds(-RelayConstants.UdpFallbackSilenceMilliseconds - 1);
         RelayLog.Warn("调试: 已切断 UDP, 等待回落 TCP.");
+    }
+
+    public async Task EnsureTcpFallbackAsync()
+    {
+        if (_mode == RelayDataMode.Tcp)
+        {
+            return;
+        }
+
+        CancellationToken token = _cts?.Token ?? CancellationToken.None;
+        await FallbackToTcpAsync(token).ConfigureAwait(false);
     }
 
     public void DebugAbort()

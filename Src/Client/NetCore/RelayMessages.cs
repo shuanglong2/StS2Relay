@@ -197,6 +197,8 @@ internal struct ZRelayCursorSyncMessage : INetMessage, IPacketSerializable
     public uint NextChecksumId;
     public List<uint> ChoiceIds = new();
     public List<int> NextRewardIds = new();
+    public int RoomIndex = -1;
+    public int NextRoomId = -1;
 
     public bool ShouldBroadcast => false;
     public NetTransferMode Mode => NetTransferMode.Reliable;
@@ -223,6 +225,9 @@ internal struct ZRelayCursorSyncMessage : INetMessage, IPacketSerializable
         {
             writer.WriteInt(rewardId);
         }
+
+        writer.WriteInt(RoomIndex);
+        writer.WriteInt(NextRoomId);
     }
 
     public void Deserialize(PacketReader reader)
@@ -243,6 +248,32 @@ internal struct ZRelayCursorSyncMessage : INetMessage, IPacketSerializable
         {
             NextRewardIds.Add(reader.ReadInt());
         }
+
+        RoomIndex = reader.ReadInt();
+        NextRoomId = reader.ReadInt();
+    }
+}
+
+internal struct ZRelayDebugHpMessage : INetMessage, IPacketSerializable
+{
+    public ulong PlayerId;
+    public int Hp;
+
+    public bool ShouldBroadcast => true;
+    public NetTransferMode Mode => NetTransferMode.Reliable;
+    public LogLevel LogLevel => LogLevel.VeryDebug;
+    public bool ShouldBuffer => false;
+
+    public void Serialize(PacketWriter writer)
+    {
+        writer.WriteULong(PlayerId);
+        writer.WriteInt(Hp);
+    }
+
+    public void Deserialize(PacketReader reader)
+    {
+        PlayerId = reader.ReadULong();
+        Hp = reader.ReadInt();
     }
 }
 

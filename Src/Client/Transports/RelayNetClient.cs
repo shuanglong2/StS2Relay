@@ -83,6 +83,11 @@ internal sealed class RelayNetClient : NetClient, IDisposable
             }
 
             _ = link.DisposeAsync();
+            if (error.Message.Contains("房间不存在", StringComparison.Ordinal))
+            {
+                ReconnectTicketStore.Clear();
+            }
+
             RelayLog.Error($"加入中继房间失败: {error.Message}");
             return new NetErrorInfo(NetError.NoInternet, selfInitiated: false);
         }

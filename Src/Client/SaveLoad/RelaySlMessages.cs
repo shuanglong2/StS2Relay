@@ -175,15 +175,27 @@ internal struct ZRelaySlSaveReceivedMessage : INetMessage, IPacketSerializable
 internal struct ZRelaySlExecuteMessage : INetMessage, IPacketSerializable
 {
     public uint RequestId;
+    public int RoomIndex;
+    public int NextRoomId;
 
     public bool ShouldBroadcast => false;
     public NetTransferMode Mode => NetTransferMode.Reliable;
     public LogLevel LogLevel => LogLevel.Info;
     public bool ShouldBuffer => false;
 
-    public void Serialize(PacketWriter writer) => writer.WriteUInt(RequestId);
+    public void Serialize(PacketWriter writer)
+    {
+        writer.WriteUInt(RequestId);
+        writer.WriteInt(RoomIndex);
+        writer.WriteInt(NextRoomId);
+    }
 
-    public void Deserialize(PacketReader reader) => RequestId = reader.ReadUInt();
+    public void Deserialize(PacketReader reader)
+    {
+        RequestId = reader.ReadUInt();
+        RoomIndex = reader.ReadInt();
+        NextRoomId = reader.ReadInt();
+    }
 }
 
 internal struct ZRelaySlBarrierReadyMessage : INetMessage, IPacketSerializable

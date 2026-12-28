@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>StS2Relay.LiveTests</RootNamespace>
+    <AssemblyName>StS2Relay.LiveTests</AssemblyName>
+  </PropertyGroup>
+</Project>

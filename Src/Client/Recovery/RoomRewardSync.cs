@@ -1,5 +1,6 @@
 using HarmonyLib;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace StS2Relay.Client;
@@ -17,6 +18,27 @@ internal static class RoomRewardSync
             }
 
             Align();
+        }
+    }
+
+    [HarmonyPatch(typeof(RewardsSetSynchronizer), nameof(RewardsSetSynchronizer.HandleRewardSetSkippedMessage))]
+    private static class RewardSkipPatch
+    {
+        private static Exception? Finalizer(Exception? __exception)
+        {
+            if (!ModGuard.AllowsGameplay || !RelayConfig.Enabled || __exception == null)
+            {
+                return __exception;
+            }
+
+            if (__exception is InvalidOperationException &&
+                __exception.Message.Contains("Tried to skip reward set", StringComparison.Ordinal))
+            {
+                RelayLog.Warn("忽略过期的奖励跳过消息: " + __exception.Message);
+                return null;
+            }
+
+            return __exception;
         }
     }
 

@@ -1069,7 +1069,6 @@ internal sealed class RelayServer
                             if (remote != null && _rooms.CanAcceptHopEndpoint(host, remote))
                             {
                                 _rooms.BindHeartbeatEndpoint(host, remote);
-                                host.DataMode = RelayDataMode.Udp;
                             }
 
                             host.LastSeen = DateTime.UtcNow;
@@ -1095,7 +1094,6 @@ internal sealed class RelayServer
                             if (remote != null && _rooms.CanAcceptHopEndpoint(client, remote))
                             {
                                 _rooms.BindHeartbeatEndpoint(client, remote);
-                                client.DataMode = RelayDataMode.Udp;
                             }
 
                             client.LastSeen = DateTime.UtcNow;
@@ -1184,7 +1182,6 @@ internal sealed class RelayServer
                         _rooms.BindEndpoint(peer, remote);
                     }
 
-                    peer.DataMode = RelayDataMode.Udp;
                     peer.LastUdpUtc = DateTime.UtcNow;
                 }
                 else

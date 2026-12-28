@@ -1,8 +1,11 @@
 using System.Runtime.CompilerServices;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
@@ -136,6 +139,7 @@ internal static class RelayMessageHub
         service.RegisterMessageHandler<ZRelaySeatMessage>(OnSeat);
         service.RegisterMessageHandler<ZRelayCursorSyncMessage>(OnCursorSync);
         service.RegisterMessageHandler<ZRelayRejoinReadyMessage>(OnRejoinReady);
+        service.RegisterMessageHandler<ZRelayDebugHpMessage>(OnDebugHp);
         RelaySlCoordinator.RegisterHandlers(service);
     }
 
@@ -238,13 +242,24 @@ internal static class RelayMessageHub
         try
         {
             Ensure(service);
+            int roomIndex = -1;
+            int nextRoomId = -1;
+            if (CombatManager.Instance.IsInProgress &&
+                RunManager.Instance.State?.CurrentRoom is CombatRoom combatRoom)
+            {
+                roomIndex = combatRoom.Id ?? -1;
+                nextRoomId = RunManager.Instance.State.NextRoomId;
+            }
+
             service.SendMessage(new ZRelayCursorSyncMessage
             {
                 NextActionId = RunManager.Instance.ActionQueueSet.NextActionId,
                 NextHookId = RunManager.Instance.ActionQueueSynchronizer.NextHookId,
                 NextChecksumId = RunManager.Instance.ChecksumTracker.NextId,
                 ChoiceIds = RunManager.Instance.PlayerChoiceSynchronizer.ChoiceIds.ToList(),
-                NextRewardIds = RunManager.Instance.RewardsSetSynchronizer.GetNextRewardIds().ToList()
+                NextRewardIds = RunManager.Instance.RewardsSetSynchronizer.GetNextRewardIds().ToList(),
+                RoomIndex = roomIndex,
+                NextRoomId = nextRoomId
             }, peerId);
         }
         catch (Exception error)
@@ -264,6 +279,11 @@ internal static class RelayMessageHub
         if (sync == null || !RunManager.Instance.IsInProgress)
         {
             return;
+        }
+
+        if (sync.Value.RoomIndex >= 0)
+        {
+            RoomLocationAlign.RememberHostLocation(sync.Value.RoomIndex, sync.Value.NextRoomId);
         }
 
         ApplyCursorSync(sync.Value);
@@ -369,15 +389,23 @@ internal static class RelayMessageHub
 
     private static async Task HandleHealSnapshotOnMainThreadAsync(uint checksumId, NetFullCombatState snapshot)
     {
-        HoldLease lease = SessionCoordinator.Acquire(HoldKind.DesyncHealingHold);
-        lock (ReplayLock)
-        {
-            _clientHealLease?.Dispose();
-            _clientHealLease = lease;
-        }
-
         try
         {
+            SceneTree? sceneTree = NGame.Instance?.GetTree();
+            if (CombatManager.Instance.IsInProgress && sceneTree != null)
+            {
+                bool idle = await WaitUntilExecutorIdleAsync(sceneTree);
+                if (!idle)
+                {
+                    RelayLog.Warn("治疗快照等待动作执行结束超时, 改为战斗回放.");
+                    INetGameService? rebuildService = CurrentService();
+                    bool rebuilt = rebuildService != null &&
+                                   await CombatReplayRebuild.TryRebuildFromLiveCombatAsync(rebuildService, snapshot);
+                    SendHealAck(checksumId, rebuilt);
+                    return;
+                }
+            }
+
             bool ok = VanillaCombatReconciler.ApplySnapshot(snapshot);
             if (!ok)
             {
@@ -390,18 +418,26 @@ internal static class RelayMessageHub
 
             SendHealAck(checksumId, ok);
         }
-        finally
+        catch (Exception error)
         {
-            lock (ReplayLock)
+            RelayLog.Warn($"治疗快照处理失败: {error.Message}");
+            SendHealAck(checksumId, false);
+        }
+    }
+
+    private static async Task<bool> WaitUntilExecutorIdleAsync(SceneTree sceneTree, int frames = 180)
+    {
+        for (int i = 0; i < frames; i++)
+        {
+            if (!CombatManager.Instance.IsInProgress || !RunManager.Instance.ActionExecutor.IsRunning)
             {
-                if (ReferenceEquals(_clientHealLease, lease))
-                {
-                    _clientHealLease = null;
-                }
+                return true;
             }
 
-            lease.Dispose();
+            await sceneTree.ToSignal(sceneTree, SceneTree.SignalName.ProcessFrame);
         }
+
+        return !CombatManager.Instance.IsInProgress || !RunManager.Instance.ActionExecutor.IsRunning;
     }
 
     private static void OnHealAck(ZRelayHealAckMessage message, ulong senderId)
@@ -607,6 +643,11 @@ internal static class RelayMessageHub
             _latestCursorSync = message;
         }
 
+        if (message.RoomIndex >= 0)
+        {
+            RoomLocationAlign.RememberHostLocation(message.RoomIndex, message.NextRoomId);
+        }
+
         if (RunManager.Instance.IsInProgress &&
             !CombatReplayRebuild.IsReplaying &&
             !RelaySlReloader.IsReloading &&
@@ -639,8 +680,9 @@ internal static class RelayMessageHub
         }
     }
 
-    private static void OnRejoinReady(ZRelayRejoinReadyMessage _, ulong senderId)
+    private static void OnRejoinReady(ZRelayRejoinReadyMessage message, ulong senderId)
     {
+        _ = message;
         if (RelaySlCoordinator.AutoPending)
         {
             CombatSeatRetainer.MarkRejoined(senderId);
@@ -655,6 +697,71 @@ internal static class RelayMessageHub
         if (CombatSeatRetainer.IsRetained(senderId))
         {
             CombatSeatRetainer.Release(senderId);
+        }
+
+        if (CombatManager.Instance.IsInProgress)
+        {
+            _ = SendLiveCombatSnapshotWhenPlayableAsync(senderId);
+        }
+    }
+
+    private static async Task SendLiveCombatSnapshotWhenPlayableAsync(ulong peerId)
+    {
+        try
+        {
+            SceneTree? sceneTree = NGame.Instance?.GetTree();
+            if (sceneTree != null)
+            {
+                await CombatReplayRebuild.WaitUntilPlayableAsync(sceneTree);
+            }
+
+            if (!CombatManager.Instance.IsInProgress || RunManager.Instance.State == null)
+            {
+                return;
+            }
+
+            NetFullCombatState snapshot = NetFullCombatState.FromRun(RunManager.Instance.State, null);
+            SendHealSnapshot(peerId, uint.MaxValue, snapshot);
+            RelayLog.Info($"已向重连客机 {peerId} 发送当前战斗快照.");
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"发送重连战斗快照失败: {error.Message}");
+        }
+    }
+
+    public static void SendDebugHp(ulong playerId, int hp)
+    {
+        INetGameService? service = CurrentService();
+        if (service == null)
+        {
+            return;
+        }
+
+        Ensure(service);
+        service.SendMessage(new ZRelayDebugHpMessage
+        {
+            PlayerId = playerId,
+            Hp = hp
+        });
+    }
+
+    private static void OnDebugHp(ZRelayDebugHpMessage message, ulong senderId)
+    {
+        _ = senderId;
+        try
+        {
+            Player? player = RunManager.Instance.State?.Players.FirstOrDefault(item => item.NetId == message.PlayerId);
+            if (player?.Creature == null)
+            {
+                return;
+            }
+
+            player.Creature.SetCurrentHpInternal(Math.Max(0, message.Hp));
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"同步调试血量失败: {error.Message}");
         }
     }
 
